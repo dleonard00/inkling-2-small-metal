@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
     std::string model_dir = env_model ? std::string(env_model)
         : (std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") + "/models/thinkingmachines/Inkling-2-Small");
     std::string metallib  = "build/inkling2_small.metallib";
-    bool run_parity = false, run_bench = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false, run_sweep_r3 = false, run_sweep_w2 = false, run_sweep_r5 = false;
+    bool run_parity = false, run_bench = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false, run_sweep_r3 = false, run_sweep_w2 = false, run_sweep_r5 = false, run_ab_r6 = false;
     std::string dump_in_ids, dump_out_logits;
     int draft_k = 7;
     int use_q4 = 1;
@@ -41,13 +41,14 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--sweep-r3")) run_sweep_r3 = true;
         else if (!std::strcmp(argv[i], "--sweep-w2")) run_sweep_w2 = true;
         else if (!std::strcmp(argv[i], "--sweep-r5")) run_sweep_r5 = true;
+        else if (!std::strcmp(argv[i], "--ab-r6")) run_ab_r6 = true;
         else if (!std::strcmp(argv[i], "--dump-logits") && i + 2 < argc) { dump_in_ids = argv[++i]; dump_out_logits = argv[++i]; }
         else if (!std::strcmp(argv[i], "--draft-k") && i + 1 < argc) draft_k = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--bf16-head")) use_q4 = 0;
         else if (!std::strcmp(argv[i], "--bf16-dspark")) use_q4_layers = 0;
         else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
     }
-    if (!run_parity && !run_bench && !run_prefill && !run_c4 && !run_profile && !run_sweep && !run_sweep_r3 && !run_sweep_w2 && !run_sweep_r5 && dump_in_ids.empty()) {
+    if (!run_parity && !run_bench && !run_prefill && !run_c4 && !run_profile && !run_sweep && !run_sweep_r3 && !run_sweep_w2 && !run_sweep_r5 && !run_ab_r6 && dump_in_ids.empty()) {
         run_parity = true;
         run_bench = true;
     }
@@ -620,6 +621,116 @@ int main(int argc, char** argv) {
                        ng, (ds_ids.size() - 1) / dt, (unsigned long long)eng.ngram_hits, (unsigned long long)eng.ngram_accepted,
                        eng.stats.total_ms / std::max<uint64_t>(1, eng.stats.spec_cycles),
                        eng.stats.dspark_prop_ms / std::max<uint64_t>(1, eng.stats.spec_cycles), ok, cn);
+            }
+        }
+    }
+
+    if (run_ab_r6) {
+        const std::vector<uint32_t> code_prompt = {
+            200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004,
+            3711, 149878, 152743, 150131, 196997, 31417, 62, 97534, 7, 97534, 8, 63,
+            149890, 159490, 82, 150053, 125617, 164999, 11, 149899, 150227, 167623, 82, 11,
+            149878, 156469, 1485, 149880, 150396, 193509, 152408, 13, 151737, 150130, 13, 200010
+        };
+        printf("\n=== R6 WAVE 1: 4K PREFILL (2-barrier flash + comb_v4 A/B) ===\n");
+        std::vector<uint32_t> p4k(4096);
+        for (uint32_t i = 0; i < 4096; ++i) p4k[i] = 1000u + (i * 37u) % 50000u;
+        std::vector<float> ref_lg4k(ink2::VOCAB);
+        for (int cv4 : {0, 1, 0}) {
+            eng.use_comb_v4 = (cv4 != 0);
+            eng.reset_slot(0);
+            auto tp0 = std::chrono::steady_clock::now();
+            (void)eng.prefill(0, p4k.data(), 4096, 0.0f, 1.0f, 0, true);
+            double tp = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+            uint32_t ids[5]; float vals[5]; eng.get_top5(0, ids, vals);
+            const float* lg = (const float*)eng.logits_buf.cpu_ptr;
+            if (cv4 == 0 && ref_lg4k[0] == 0.0f) std::memcpy(ref_lg4k.data(), lg, ink2::VOCAB * sizeof(float));
+            float mxd = 0.0f;
+            for (uint32_t v = 0; v < ink2::VOCAB; ++v) mxd = std::max(mxd, std::fabs(lg[v] - ref_lg4k[v]));
+            printf("  [4K comb_v4=%d] %.3fs = %.1f tok/s | top1=(%u,%.3f) max_logit_diff=%.6f\n",
+                   cv4, tp, 4096.0 / tp, ids[0], vals[0], mxd);
+        }
+        eng.use_comb_v4 = true;
+
+        printf("\n=== R6 WAVE 2A: COUNT-SPLIT (grp4 + nax16_db) VS R5 (M=24, 32, 48, 64, 160) ===\n");
+        for (uint32_t M_t : {24u, 32u, 48u, 64u, 160u}) {
+            std::vector<uint32_t> toks_m(M_t);
+            for (uint32_t i = 0; i < M_t; ++i) toks_m[i] = 1000u + (i * 53u) % 40000u;
+            std::vector<float> ref_m(ink2::VOCAB);
+            for (int sp : {0, 1, 2, 3, 0}) {
+                eng.use_split16_moe = (sp > 0);
+                eng.split16_thresh  = (sp > 0) ? (uint32_t)sp : 2u;
+                eng.reset_slot(0);
+                auto tm0 = std::chrono::steady_clock::now();
+                (void)eng.prefill(0, toks_m.data(), M_t, 0.0f, 1.0f, 0, false);
+                double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count();
+                const float* lg = (const float*)eng.logits_buf.cpu_ptr;
+                if (sp == 0 && ref_m[0] == 0.0f) std::memcpy(ref_m.data(), lg, ink2::VOCAB * sizeof(float));
+                float mxd = 0.0f;
+                for (uint32_t v = 0; v < ink2::VOCAB; ++v) mxd = std::max(mxd, std::fabs(lg[v] - ref_m[v]));
+                uint32_t ids[5]; float vals[5]; eng.get_top5(0, ids, vals);
+                printf("  [M=%3u split16=%d] %6.2f ms | top1=(%u,%.2f) max_diff=%.5f\n", M_t, sp, dt_ms, ids[0], vals[0], mxd);
+            }
+        }
+        eng.use_split16_moe = true; eng.split16_thresh = 2u;
+
+        printf("\n=== R6 WAVE 2B: c8 & c16 BATCHED DSPARK + BATCHED OBSERVE + EXACT PARITY ===\n");
+        for (uint32_t nc : {8u, 16u}) {
+            std::vector<uint32_t> slots(nc), toks(nc), out_ar(nc);
+            std::vector<float> temps(nc, 0.0f), topps(nc, 1.0f);
+            std::vector<int> topks(nc, 0);
+            std::vector<const uint32_t*> ptrs(nc);
+            std::vector<uint32_t> lens(nc);
+            for (uint32_t s = 0; s < nc; ++s) {
+                slots[s] = s;
+                ptrs[s] = code_prompt.data();
+                lens[s] = (uint32_t)code_prompt.size() - (s % 4u) * 4u;
+            }
+            // Reference AR
+            std::vector<std::vector<uint32_t>> ref_ids(nc);
+            for (uint32_t s = 0; s < nc; ++s) eng.reset_slot(s);
+            auto tpf0 = std::chrono::steady_clock::now();
+            eng.prefill_batch(slots.data(), ptrs.data(), lens.data(), nc, temps.data(), topps.data(), topks.data(), false, toks.data());
+            double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tpf0).count();
+            for (uint32_t s = 0; s < nc; ++s) ref_ids[s].push_back(toks[s]);
+            for (int st = 0; st < 24; ++st) {
+                eng.decode_step_batch(slots.data(), toks.data(), nc, temps.data(), topps.data(), topks.data(), out_ar.data());
+                for (uint32_t s = 0; s < nc; ++s) { toks[s] = out_ar[s]; ref_ids[s].push_back(toks[s]); }
+            }
+            printf("  [c%u prefill_batch] %.2f ms\n", nc, pf_ms);
+
+            const std::vector<int> max_ms = (nc == 8u) ? std::vector<int>{32, 48} : std::vector<int>{32, 48, 64};
+            for (int sp16 : {0, 1}) {
+                eng.use_split16_moe = (sp16 != 0);
+                for (int mm : max_ms) {
+                    if (nc == 8u) eng.c8_max_m = mm; else eng.c16_max_m = mm;
+                    std::vector<std::vector<uint32_t>> dsp_ids(nc);
+                    for (uint32_t s = 0; s < nc; ++s) eng.reset_slot(s);
+                    eng.prefill_batch(slots.data(), ptrs.data(), lens.data(), nc, temps.data(), topps.data(), topks.data(), true, toks.data());
+                    for (uint32_t s = 0; s < nc; ++s) dsp_ids[s].push_back(toks[s]);
+                    eng.stats.reset();
+                    auto td0 = std::chrono::steady_clock::now();
+                    uint32_t tot = 0, target = nc * 24u;
+                    while (tot < target) {
+                        uint32_t em[ink2::Inkling2Engine::MAX_SLOTS][8] = {}, cnt[ink2::Inkling2Engine::MAX_SLOTS] = {};
+                        eng.decode_step_dspark_batch(slots.data(), toks.data(), nc, temps.data(), topps.data(), topks.data(), em, cnt);
+                        for (uint32_t s = 0; s < nc; ++s) {
+                            for (uint32_t j = 0; j < cnt[s]; ++j) { dsp_ids[s].push_back(em[s][j]); toks[s] = em[s][j]; }
+                            tot += cnt[s];
+                        }
+                    }
+                    double td = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+                    size_t mt = 0, ct = 0;
+                    for (uint32_t s = 0; s < nc; ++s) {
+                        size_t cn = std::min(ref_ids[s].size(), dsp_ids[s].size()), ok = 0;
+                        for (; ok < cn && ref_ids[s][ok] == dsp_ids[s][ok]; ++ok) {}
+                        mt += ok; ct += cn;
+                    }
+                    printf("  [c%-2u sp16=%d maxM=%2d] %6.2f agg (%5.2f/s) | ver=%5.2fms prop=%4.2fms | AR=%zu/%zu\n",
+                           nc, sp16, mm, tot / td, (tot / (double)nc) / td,
+                           eng.stats.total_ms / std::max<uint64_t>(1, eng.stats.spec_cycles),
+                           eng.stats.dspark_prop_ms / std::max<uint64_t>(1, eng.stats.spec_cycles), mt, ct);
+                }
             }
         }
     }

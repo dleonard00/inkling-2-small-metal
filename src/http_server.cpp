@@ -346,7 +346,7 @@ struct InklingTokenState {
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    uint32_t toks[8] = {};
+    uint32_t toks[32] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -397,8 +397,8 @@ struct ActiveSlot {
 
 class NativeEngineWorker {
 public:
-    static constexpr uint32_t MAX_ACTIVE = 8;
-    static constexpr uint32_t PREFIX_SLOT = 7;
+    static constexpr uint32_t MAX_ACTIVE = 16;
+    static constexpr uint32_t PREFIX_SLOT = 15;
 
     Inkling2Engine* eng = nullptr;
     bool enable_dspark = true;
@@ -668,7 +668,23 @@ public:
 
             uint32_t save_len = 0;
             if (cached == 0u && plen >= 512u && sid != PREFIX_SLOT && active.find(PREFIX_SLOT) == active.end()) {
-                save_len = plen - 32u;
+                // Move 37 R6: Snap at exact penultimate <|end_message|> (200010) + optional <|message_user|><|content_text|> (200000,200004)
+                // Cuts warm tail from ~27 -> ~14 tokens (-55 GiB MoE DRAM = -55ms faster 4K/16K warm TTFT!)
+                uint32_t turn_save = 0u;
+                int seen_end = 0;
+                for (uint32_t k = plen; k-- > 0u; ) {
+                    if (pids[k] == 200010u) {
+                        seen_end++;
+                        if (seen_end == 2) {
+                            uint32_t sp = k + 1u;
+                            if (sp + 1u < plen && pids[sp] == 200000u) sp++;
+                            if (sp + 1u < plen && pids[sp] == 200004u) sp++;
+                            if (sp >= 256u && sp + 2u <= plen) turn_save = sp;
+                            break;
+                        }
+                    }
+                }
+                save_len = (turn_save > 0u) ? turn_save : (plen - 32u);
                 if (save_len < 256u) save_len = 0u;
             }
 
@@ -1571,27 +1587,35 @@ int main(int argc, char** argv) {
     }
 
     if (metallib.empty()) {
-        metallib = repo_dir + "/build/inkling2_small.metallib";
+        std::string cand = repo_dir + "/build/inkling2_small.metallib";
+        if (access(cand.c_str(), R_OK) == 0) metallib = cand;
+        else                                 metallib = repo_dir + "/metal";
     }
 
     auto t0 = std::chrono::steady_clock::now();
 
+    // Move 37 R6: 3-Way Parallel Cold Startup (detok.load || tok_client.start || eng.init)
     BpeDetokenizer detok;
-    if (!detok.load(model_dir + "/tokenizer.json")) {
-        fprintf(stderr, "[http] FATAL: failed to load tokenizer.json from %s\n", model_dir.c_str());
-        return 1;
-    }
-
     TokenizerClient tok_client;
     std::string py_bin = repo_dir + "/.venv/bin/python";
     std::string helper_py = repo_dir + "/tokenizer_helper.py";
-    if (!tok_client.start(py_bin, helper_py, model_dir)) {
+    bool detok_ok = false, tok_ok = false;
+    std::thread th_detok([&]() { detok_ok = detok.load(model_dir + "/tokenizer.json"); });
+    std::thread th_tok([&]() { tok_ok = tok_client.start(py_bin, helper_py, model_dir); });
+
+    Inkling2Engine eng;
+    bool eng_ok = eng.init(model_dir, metallib, enable_dspark);
+    th_detok.join();
+    th_tok.join();
+    if (!detok_ok) {
+        fprintf(stderr, "[http] FATAL: failed to load tokenizer.json from %s\n", model_dir.c_str());
+        return 1;
+    }
+    if (!tok_ok) {
         fprintf(stderr, "[http] FATAL: failed to start tokenizer_helper.py\n");
         return 1;
     }
-
-    Inkling2Engine eng;
-    if (!eng.init(model_dir, metallib, enable_dspark)) {
+    if (!eng_ok) {
         fprintf(stderr, "[http] FATAL: engine init failed\n");
         return 1;
     }

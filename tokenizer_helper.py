@@ -3,15 +3,53 @@
 Called ONCE per HTTP request before prefill (0% CPU & 0 GIL during decode / SSE streaming).
 Supports OpenAI /v1/chat/completions, OpenAI /v1/completions, and Anthropic /v1/messages.
 """
+from collections import OrderedDict
 import json
 import sys
 from pathlib import Path
 from transformers import AutoTokenizer
 
+TURN_BOUNDARY = "<|end_message|>"
+TURN_BOUNDARY_LEN = len(TURN_BOUNDARY)
+
 
 def main():
     model_dir = Path(sys.argv[1])
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+    full_cache: OrderedDict[str, list[int]] = OrderedDict()
+    pref_cache: OrderedDict[str, list[int]] = OrderedDict()
+    MAX_CACHE = 32
+
+    def encode_cached(rendered: str) -> list[int]:
+        hit = full_cache.get(rendered)
+        if hit is not None:
+            full_cache.move_to_end(rendered)
+            return hit
+        ids = None
+        if len(rendered) >= 1024:
+            last_b = rendered.rfind(TURN_BOUNDARY)
+            prev_b = rendered.rfind(TURN_BOUNDARY, 0, last_b) if last_b > 0 else -1
+            if prev_b > 0:
+                sp = prev_b + TURN_BOUNDARY_LEN
+                prefix_str = rendered[:sp]
+                p_ids = pref_cache.get(prefix_str)
+                if p_ids is not None:
+                    pref_cache.move_to_end(prefix_str)
+                    ids = p_ids + tok.encode(rendered[sp:], add_special_tokens=False)
+                else:
+                    p_ids = tok.encode(prefix_str, add_special_tokens=False)
+                    t_ids = tok.encode(rendered[sp:], add_special_tokens=False)
+                    pref_cache[prefix_str] = p_ids
+                    if len(pref_cache) > MAX_CACHE:
+                        pref_cache.popitem(last=False)
+                    ids = p_ids + t_ids
+        if ids is None:
+            ids = tok.encode(rendered, add_special_tokens=False)
+        full_cache[rendered] = ids
+        if len(full_cache) > MAX_CACHE:
+            full_cache.popitem(last=False)
+        return ids
+
     sys.stdout.write("READY\n")
     sys.stdout.flush()
 
@@ -28,7 +66,7 @@ def main():
                 prompt = body.get("prompt", "")
                 if isinstance(prompt, list):
                     prompt = prompt[0] if prompt else ""
-                ids = tok.encode(str(prompt), add_special_tokens=False)
+                ids = encode_cached(str(prompt))
                 stop = body.get("stop") or []
                 if isinstance(stop, str):
                     stop = [stop]
@@ -87,7 +125,7 @@ def main():
                 if tools:
                     kwargs["tools"] = tools
                 rendered = tok.apply_chat_template(msgs, **kwargs)
-                ids = tok.encode(rendered, add_special_tokens=False)
+                ids = encode_cached(rendered)
                 stop = body.get("stop_sequences") or []
                 if isinstance(stop, str):
                     stop = [stop]
@@ -106,7 +144,7 @@ def main():
                 if tools:
                     kwargs["tools"] = tools
                 rendered = tok.apply_chat_template(messages, **kwargs)
-                ids = tok.encode(rendered, add_special_tokens=False)
+                ids = encode_cached(rendered)
                 stop = body.get("stop") or []
                 if isinstance(stop, str):
                     stop = [stop]

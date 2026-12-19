@@ -134,12 +134,42 @@ MMContext* mm_init(const char* metallib_path) {
         NSError* err = nil;
         id<MTLLibrary> lib = nil;
         if (metallib_path && metallib_path[0] != '\0') {
-            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path]];
-            lib = [dev newLibraryWithURL:url error:&err];
-            if (!lib) {
-                fprintf(stderr, "[metal] Failed to load metallib '%s': %s\n",
-                        metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
-                return nullptr;
+            NSString* pathStr = [NSString stringWithUTF8String:metallib_path];
+            BOOL isDir = NO;
+            BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:pathStr isDirectory:&isDir];
+            if (exists && !isDir && [pathStr hasSuffix:@".metallib"]) {
+                NSURL* url = [NSURL fileURLWithPath:pathStr];
+                lib = [dev newLibraryWithURL:url error:&err];
+                if (!lib) {
+                    fprintf(stderr, "[metal] Failed to load metallib '%s': %s\n",
+                            metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
+                    return nullptr;
+                }
+            } else {
+                // Zero-Xcode Runtime Metal 4.1 Fallback: compile metal/common.metal + kernels_inkling2.metal directly!
+                NSString* metalDir = isDir ? pathStr : [pathStr stringByDeletingLastPathComponent];
+                NSString* commonSrc = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"common.metal"]
+                                                                encoding:NSUTF8StringEncoding error:&err];
+                NSString* kernSrc   = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"kernels_inkling2.metal"]
+                                                                encoding:NSUTF8StringEncoding error:&err];
+                if (!commonSrc || !kernSrc) {
+                    fprintf(stderr, "[metal] Failed to read .metal sources from '%s': %s\n",
+                            metalDir.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
+                    return nullptr;
+                }
+                NSString* stripped = [kernSrc stringByReplacingOccurrencesOfString:@"#include \"common.metal\"" withString:@""];
+                NSString* fullSrc  = [NSString stringWithFormat:@"%@\n%@\n", commonSrc, stripped];
+                MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+                opts.languageVersion = (MTLLanguageVersion)((4 << 16) | 1); // MTLLanguageVersion4_1
+                opts.mathMode = MTLMathModeFast;
+                lib = [dev newLibraryWithSource:fullSrc options:opts error:&err];
+                if (!lib) {
+                    fprintf(stderr, "[metal] Zero-Xcode Metal 4.1 runtime compile failed: %s\n",
+                            err ? err.localizedDescription.UTF8String : "unknown");
+                    return nullptr;
+                }
+                fprintf(stderr, "[metal] Compiled Metal 4.1 kernels at runtime from %s (Zero-Xcode mode)\n",
+                        metalDir.UTF8String);
             }
         }
 

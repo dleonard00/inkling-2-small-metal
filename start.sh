@@ -95,8 +95,15 @@ cmd_start() {
     echo "Creating .venv with uv..."
     (cd "$DIR" && uv sync)
   fi
-  if [[ ! -f "$DIR/build/inkling2-http" || ! -f "$DIR/build/libinkling2_small_metal.dylib" || ! -f "$DIR/build/inkling2_small.metallib" ]]; then
-    (cd "$DIR" && make -j4)
+  if [[ ! -f "$DIR/build/inkling2-http" || ! -f "$DIR/build/libinkling2_small_metal.dylib" ]]; then
+    if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+      (cd "$DIR" && make -j4)
+    else
+      echo "[start.sh] Full Xcode metal compiler not found; building C++20 targets for Zero-Xcode runtime Metal 4.1..."
+      (cd "$DIR" && make -j4 build/libinkling2_small_metal.dylib build/inkling2-http)
+    fi
+  elif [[ ! -f "$DIR/build/inkling2_small.metallib" ]] && xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+    (cd "$DIR" && make -j4 build/inkling2_small.metallib)
   fi
   extra_args=()
   [[ "$NO_DSPARK" == "1" ]] && extra_args+=(--no-dspark)
