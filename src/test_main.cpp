@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
     std::string model_dir = env_model ? std::string(env_model)
         : (std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") + "/models/thinkingmachines/Inkling-2-Small");
     std::string metallib  = "build/inkling2_small.metallib";
-    bool run_parity = false, run_bench = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false, run_sweep_r3 = false, run_sweep_w2 = false, run_sweep_r5 = false, run_ab_r6 = false;
+    bool run_parity = false, run_bench = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false, run_sweep_r3 = false, run_sweep_w2 = false, run_sweep_r5 = false, run_ab_r6 = false, run_ab_r7 = false;
     std::string dump_in_ids, dump_out_logits;
     int draft_k = 7;
     int use_q4 = 1;
@@ -42,13 +42,14 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--sweep-w2")) run_sweep_w2 = true;
         else if (!std::strcmp(argv[i], "--sweep-r5")) run_sweep_r5 = true;
         else if (!std::strcmp(argv[i], "--ab-r6")) run_ab_r6 = true;
+        else if (!std::strcmp(argv[i], "--ab-r7")) run_ab_r7 = true;
         else if (!std::strcmp(argv[i], "--dump-logits") && i + 2 < argc) { dump_in_ids = argv[++i]; dump_out_logits = argv[++i]; }
         else if (!std::strcmp(argv[i], "--draft-k") && i + 1 < argc) draft_k = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--bf16-head")) use_q4 = 0;
         else if (!std::strcmp(argv[i], "--bf16-dspark")) use_q4_layers = 0;
         else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
     }
-    if (!run_parity && !run_bench && !run_prefill && !run_c4 && !run_profile && !run_sweep && !run_sweep_r3 && !run_sweep_w2 && !run_sweep_r5 && !run_ab_r6 && dump_in_ids.empty()) {
+    if (!run_parity && !run_bench && !run_prefill && !run_c4 && !run_profile && !run_sweep && !run_sweep_r3 && !run_sweep_w2 && !run_sweep_r5 && !run_ab_r6 && !run_ab_r7 && dump_in_ids.empty()) {
         run_parity = true;
         run_bench = true;
     }
@@ -732,6 +733,83 @@ int main(int argc, char** argv) {
                            eng.stats.dspark_prop_ms / std::max<uint64_t>(1, eng.stats.spec_cycles), mt, ct);
                 }
             }
+        }
+    }
+
+    if (run_ab_r7) {
+        printf("\n=== MOVE 37 R7 WAVE 3C: c16/c32 PARITY ISOLATION ===\n");
+        const std::vector<std::vector<uint32_t>> clean_prompts = {
+            {200008, 200000, 200004, 15283, 261, 14887, 3600, 316, 47409, 261, 3774, 290, 4449, 1599, 290, 2248, 261, 412, 11, 200010, 200001, 200004},
+            {200008, 200000, 200004, 4827, 382, 220, 16, 22, 353, 220, 17, 18, 30, 200010, 200001, 200004},
+            {200008, 200000, 200004, 15283, 261, 14887, 3600, 316, 47409, 261, 3774, 11, 200010, 200001, 200004},
+            {200008, 200000, 200004, 4827, 382, 261, 9029, 328, 12953, 30, 200010, 200001, 200004},
+        };
+        // Also verify c1 solo AR reference for clean_prompts[0] vs c16 ref_ids[0]!
+        eng.reset_slot(0);
+        std::vector<uint32_t> solo_ref;
+        uint32_t st = eng.prefill(0, clean_prompts[0].data(), (uint32_t)clean_prompts[0].size(), 0.0f, 1.0f, 0, false);
+        solo_ref.push_back(st);
+        for (int i = 0; i < 20; ++i) { st = eng.decode_step_ar(0, st, 0.0f, 1.0f, 0, false); solo_ref.push_back(st); }
+
+        uint32_t nc = 16u;
+        std::vector<uint32_t> slots(nc), toks(nc), out(nc);
+        std::vector<float> temps(nc, 0.0f), topps(nc, 1.0f);
+        std::vector<int> topks(nc, 0);
+        std::vector<const uint32_t*> ptrs(nc);
+        std::vector<uint32_t> lens(nc);
+        std::vector<std::vector<uint32_t>> ref_ids(nc);
+        for (uint32_t s = 0; s < nc; ++s) {
+            slots[s] = s; eng.reset_slot(s);
+            const auto& pr = clean_prompts[s % 4u];
+            ptrs[s] = pr.data(); lens[s] = (uint32_t)pr.size();
+        }
+        eng.prefill_batch(slots.data(), ptrs.data(), lens.data(), nc, temps.data(), topps.data(), topks.data(), false, toks.data());
+        for (uint32_t s = 0; s < nc; ++s) ref_ids[s].push_back(toks[s]);
+        for (int i = 0; i < 20; ++i) {
+            eng.decode_step_batch(slots.data(), toks.data(), nc, temps.data(), topps.data(), topks.data(), out.data());
+            for (uint32_t s = 0; s < nc; ++s) { toks[s] = out[s]; ref_ids[s].push_back(out[s]); }
+        }
+        size_t s0_ok = 0;
+        for (; s0_ok < solo_ref.size() && solo_ref[s0_ok] == ref_ids[0][s0_ok]; ++s0_ok) {}
+        printf("  [solo_c1 vs batch_c16 ref[0]] match=%zu/%zu\n", s0_ok, solo_ref.size());
+
+        struct Iso { int mode; int sk; int swz; const char* lbl; };
+        const Iso isos[] = {
+            {1, 0, 0, "R6_pure(m1,sk0,swz0)"},
+            {1, 1, 0, "m1,sk1,swz0"},
+            {5, 0, 0, "m5,sk0,swz0"},
+            {5, 1, 1, "R7_full(m5,sk1,swz1)"},
+        };
+        for (const auto& c : isos) {
+            eng.moe_seg128_mode = c.mode; eng.use_sk_m64 = (c.sk != 0); eng.use_gemm_swiz = (c.swz != 0);
+            eng.c16_max_m = 64;
+            std::vector<std::vector<uint32_t>> dsp_ids(nc);
+            for (uint32_t s = 0; s < nc; ++s) eng.reset_slot(s);
+            eng.prefill_batch(slots.data(), ptrs.data(), lens.data(), nc, temps.data(), topps.data(), topks.data(), true, toks.data());
+            for (uint32_t s = 0; s < nc; ++s) dsp_ids[s].push_back(toks[s]);
+            eng.stats.reset();
+            auto td0 = std::chrono::steady_clock::now();
+            uint32_t tot = 0, target = nc * 20u;
+            while (tot < target) {
+                uint32_t em[ink2::Inkling2Engine::MAX_SLOTS][8] = {}, cnt[ink2::Inkling2Engine::MAX_SLOTS] = {};
+                eng.decode_step_dspark_batch(slots.data(), toks.data(), nc, temps.data(), topps.data(), topks.data(), em, cnt);
+                for (uint32_t s = 0; s < nc; ++s) {
+                    for (uint32_t j = 0; j < cnt[s]; ++j) { dsp_ids[s].push_back(em[s][j]); toks[s] = em[s][j]; }
+                    tot += cnt[s];
+                }
+            }
+            double td = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+            size_t mt = 0, ct = 0, mt_solo = 0;
+            for (uint32_t s = 0; s < nc; ++s) {
+                size_t cn = std::min(ref_ids[s].size(), dsp_ids[s].size()), ok = 0;
+                for (; ok < cn && ref_ids[s][ok] == dsp_ids[s][ok]; ++ok) {}
+                mt += ok; ct += cn;
+            }
+            for (; mt_solo < std::min(solo_ref.size(), dsp_ids[0].size()) && solo_ref[mt_solo] == dsp_ids[0][mt_solo]; ++mt_solo) {}
+            printf("  [c16 %-21s] %6.2f agg | ver=%5.2fms | vs_c16=%zu/%zu | s0_vs_solo=%zu/%zu (ref[7]=%u dsp[7]=%u solo[7]=%u)\n",
+                   c.lbl, tot / td, eng.stats.total_ms / std::max<uint64_t>(1, eng.stats.spec_cycles),
+                   mt, ct, mt_solo, std::min(solo_ref.size(), dsp_ids[0].size()),
+                   ref_ids[0][7], dsp_ids[0][7], solo_ref[7]);
         }
     }
 

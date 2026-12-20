@@ -2,11 +2,13 @@
 #include <Accelerate/Accelerate.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -28,7 +30,7 @@ static constexpr uint32_t HD = 128;
 static constexpr uint32_t D_REL = 16;
 static constexpr uint32_t REL_EXT = 1024;
 static constexpr uint32_t SWA_WIN = 1024;
-static constexpr uint32_t SWA_RING = 7168; // >= MAX_M(6144) + SWA_WIN(1024) -> zero SWA ring overwrite during 6K prefill!
+static constexpr uint32_t SWA_RING = 7168; // >= MAX_M(6144) + SWA_WIN(1024) -> keeps mid_sorted SLC-hot!
 static constexpr uint32_t DSP_CTX_RING = 2048; // >= SWA_WIN(1024) + tail(64) -> zero DSpark ctx ring overwrite on checkpoint prefill!
 static constexpr uint32_t N_EXPERTS = 384;
 static constexpr uint32_t TOP_K = 8;
@@ -62,6 +64,7 @@ struct CopyJob {
     uint64_t file_offset;
     uint64_t nbytes;
     uint8_t* dst;
+    MMBuffer* dst_buf = nullptr;
 };
 
 struct LayerWeights {
@@ -173,7 +176,8 @@ public:
     DSparkWeights dspark;
 
     bool load(MMContext* c, const std::string& model_dir, bool load_dspark, MMPipeline* first_touch_pso,
-              MMPipeline* q4_quant_pso) {
+              MMPipeline* q4_quant_pso, std::function<void()> on_before_q4 = nullptr) {
+        auto t_load0 = std::chrono::steady_clock::now();
         ctx = c;
         ergo::SafetensorsIndex idx;
         if (!idx.load_directory(model_dir)) {
@@ -200,7 +204,7 @@ public:
             const auto& ti = req(name);
             size_t nb = (max_bytes > 0 && max_bytes < ti.nbytes) ? max_bytes : ti.nbytes;
             auto sl = arena.alloc(nb);
-            jobs.push_back({ti.file_path, ti.file_offset, nb, (uint8_t*)sl.cpu_ptr});
+            jobs.push_back({ti.file_path, ti.file_offset, nb, (uint8_t*)sl.cpu_ptr, sl.buf});
             return sl;
         };
         auto alloc_stack = [&](ergo::MetalArena& arena, const std::vector<std::string>& names) -> ergo::Slice {
@@ -210,7 +214,7 @@ public:
             size_t off = 0;
             for (const auto& n : names) {
                 const auto& ti = req(n);
-                jobs.push_back({ti.file_path, ti.file_offset, ti.nbytes, (uint8_t*)sl.cpu_ptr + off});
+                jobs.push_back({ti.file_path, ti.file_offset, ti.nbytes, (uint8_t*)sl.cpu_ptr + off, sl.buf});
                 off += ti.nbytes;
             }
             return sl;
@@ -331,7 +335,7 @@ public:
             auto malloc_copy = [&](const std::string& name) -> ergo::Slice {
                 const auto& ti = mreq(name);
                 auto sl = weight_arena->alloc(ti.nbytes);
-                jobs.push_back({ti.file_path, ti.file_offset, ti.nbytes, (uint8_t*)sl.cpu_ptr});
+                jobs.push_back({ti.file_path, ti.file_offset, ti.nbytes, (uint8_t*)sl.cpu_ptr, sl.buf});
                 return sl;
             };
             auto malloc_stack = [&](const std::vector<std::string>& names) -> ergo::Slice {
@@ -341,7 +345,7 @@ public:
                 size_t off = 0;
                 for (const auto& n : names) {
                     const auto& ti = mreq(n);
-                    jobs.push_back({ti.file_path, ti.file_offset, ti.nbytes, (uint8_t*)sl.cpu_ptr + off});
+                    jobs.push_back({ti.file_path, ti.file_offset, ti.nbytes, (uint8_t*)sl.cpu_ptr + off, sl.buf});
                     off += ti.nbytes;
                 }
                 return sl;
@@ -407,15 +411,34 @@ public:
             dspark.loaded = true;
         }
 
-        // 4. Commit residency & UltraFusion GPU first-touch BEFORE CPU pread!
+        // 4 & 5. Move 37 R7: Pipelined Slab-by-Slab GPU UltraFusion First-Touch OVERLAPPED with 16-Thread Direct-DMA pread!
+        // Hides ~6.3s of GPU page-faulting behind SSD I/O while preserving 100% dual-die GPU-first-touch striping!
+        auto t_ft0 = std::chrono::steady_clock::now();
         shared_arena->commit_and_first_touch(first_touch_pso);
-        weight_arena->commit_and_first_touch(first_touch_pso);
+        weight_arena->commit_residency_only();
+        const size_t n_wslabs = weight_arena->num_slabs();
+        std::vector<std::atomic<bool>> slab_ready(n_wslabs);
+        for (size_t i = 0; i < n_wslabs; ++i) slab_ready[i].store(false, std::memory_order_relaxed);
+        double ft_s = 0.0;
+        std::thread ft_thread([&]() {
+            MMArgTable* ft_at = mm_argtable_create(ctx, 4);
+            for (size_t i = 0; i < n_wslabs; ++i) {
+                weight_arena->first_touch_slab(i, first_touch_pso, ft_at);
+                slab_ready[i].store(true, std::memory_order_release);
+            }
+            mm_argtable_destroy(ft_at);
+            ft_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ft0).count();
+        });
 
-        // 5. Parallel Direct-DMA (F_NOCACHE + F_RDAHEAD=0) pread grouped by file!
+        auto t_pr0 = std::chrono::steady_clock::now();
         std::unordered_map<std::string, std::vector<CopyJob>> by_file;
+        std::unordered_map<std::string, int> file_min_slab;
         uint64_t total_bytes = 0;
         for (auto& j : jobs) {
             total_bytes += j.nbytes;
+            int si = weight_arena->find_slab_index(j.dst_buf);
+            auto it = file_min_slab.find(j.file_path);
+            if (it == file_min_slab.end() || si < it->second) file_min_slab[j.file_path] = si;
             by_file[j.file_path].push_back(std::move(j));
         }
         std::vector<std::string> files;
@@ -425,6 +448,10 @@ public:
                       [](const CopyJob& a, const CopyJob& b) { return a.file_offset < b.file_offset; });
             files.push_back(kv.first);
         }
+        // Schedule lower-slab files first so SSD starts streaming as soon as Slab 0 finishes first_touch (~0.28s)!
+        std::sort(files.begin(), files.end(), [&](const std::string& a, const std::string& b) {
+            return file_min_slab[a] < file_min_slab[b];
+        });
 
         std::atomic<size_t> next_file{0};
         const int n_threads = std::min<int>(16, (int)files.size());
@@ -443,6 +470,10 @@ public:
                     }
                     ergo::SafetensorsIndex::configure_direct_io(fd);
                     for (const auto& j : by_file[fp]) {
+                        int si = weight_arena->find_slab_index(j.dst_buf);
+                        if (si >= 0) {
+                            while (!slab_ready[(size_t)si].load(std::memory_order_acquire)) usleep(1000);
+                        }
                         if (!ergo::SafetensorsIndex::pread_exact(fd, j.dst, j.nbytes, j.file_offset, bounce)) {
                             fprintf(stderr, "[weights] pread failed: %s off=%llu nb=%llu\n",
                                     fp.c_str(), (unsigned long long)j.file_offset, (unsigned long long)j.nbytes);
@@ -454,6 +485,9 @@ public:
             });
         }
         for (auto& th : workers) th.join();
+        ft_thread.join();
+        double pread_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pr0).count();
+        auto t_fold0 = std::chrono::steady_clock::now();
 
         // 6. Compute NVFP4 phi[384] = amax / denom AND transpose rel_proj [16, 1024] -> [1024, 16] for 32B coalesced loads!
         for (uint32_t l = 0; l < N_LAYERS; ++l) {
@@ -547,28 +581,38 @@ public:
                     }
                 }
             }
-            // Quantize fold_w_t [256, VOCAB] -> int8 fold_w_q8 (51 MB -> fits 100% inside M5 Ultra 96 MB SLC!)
+            // Quantize fold_w_t [256, VOCAB] -> int8 fold_w_q8 across 8 threads (51 MB -> fits 100% inside M5 Ultra SLC!)
             {
                 int8_t* fq8 = (int8_t*)dspark.fold_w_q8.cpu_ptr;
                 float*  fsc = (float*)dspark.fold_w_sc.cpu_ptr;
-                for (uint32_t r = 0; r < DSP_RANK; ++r) {
-                    const uint16_t* row = fw_t + (size_t)r * VOCAB;
-                    float amax = 0.0f;
-                    for (uint32_t v = 0; v < VOCAB; ++v) amax = std::max(amax, std::fabs(bf16_to_f32(row[v])));
-                    float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
-                    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                    fsc[r] = sc;
-                    int8_t* dst = fq8 + (size_t)r * VOCAB;
-                    for (uint32_t v = 0; v < VOCAB; ++v) {
-                        int q = (int)std::lrint(bf16_to_f32(row[v]) * inv);
-                        dst[v] = (int8_t)std::clamp(q, -127, 127);
-                    }
+                constexpr uint32_t QT = 8u;
+                std::vector<std::thread> qth;
+                qth.reserve(QT);
+                for (uint32_t t = 0; t < QT; ++t) {
+                    qth.emplace_back([&, t]() {
+                        uint32_t r0 = (DSP_RANK * t) / QT, r1 = (DSP_RANK * (t + 1u)) / QT;
+                        for (uint32_t r = r0; r < r1; ++r) {
+                            const uint16_t* row = fw_t + (size_t)r * VOCAB;
+                            float amax = 0.0f;
+                            for (uint32_t v = 0; v < VOCAB; ++v) amax = std::max(amax, std::fabs(bf16_to_f32(row[v])));
+                            float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+                            float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                            fsc[r] = sc;
+                            int8_t* dst = fq8 + (size_t)r * VOCAB;
+                            for (uint32_t v = 0; v < VOCAB; ++v) {
+                                int q = (int)std::lrint(bf16_to_f32(row[v]) * inv);
+                                dst[v] = (int8_t)std::clamp(q, -127, 127);
+                            }
+                        }
+                    });
                 }
+                for (auto& th : qth) th.join();
             }
+            double fold_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fold0).count();
+            if (on_before_q4) on_before_q4();
+            auto t_q40 = std::chrono::steady_clock::now();
 
             // Runtime GPU quantize unembed[:VOCAB] -> Q4_G64 for draft base logits!
-            // Note: unembed is in bank 1, q4_unembed is in bank 2 -> attach unembed's slab to bank 2 briefly or quantize on CPU?
-            // Wait: mm_buf_attach_bank(ctx, unembed.buf, 2) is literally 1 line and already in metal_bridge.h!!
             if (q4_quant_pso) {
                 mm_residency_commit(ctx);
                 struct InkQ4Params { uint32_t M, N, K, _pad; };
@@ -600,6 +644,12 @@ public:
                 mm_cmd_submit_and_wait(ctx, nullptr);
                 mm_argtable_destroy(at);
             }
+            double q4_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_q40).count();
+            double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+            fprintf(stderr, "[weights] Stage timings: first_touch=%.2fs pread=%.2fs fold=%.2fs q4_quant=%.2fs total=%.2fs\n",
+                    ft_s, pread_s, fold_s, q4_s, tot_s);
+        } else {
+            if (on_before_q4) on_before_q4();
         }
 
         fprintf(stderr, "[weights] Loaded %.2f GiB weights (shared=%.2f/%.2f GiB, banks=%.2f/%.2f GiB, dspark=%s)\n",
