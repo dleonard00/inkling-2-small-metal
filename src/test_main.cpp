@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
     std::string model_dir = env_model ? std::string(env_model)
         : (std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") + "/models/thinkingmachines/Inkling-2-Small");
     std::string metallib  = "build/inkling2_small.metallib";
-    bool run_parity = false, run_bench = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false, run_sweep_r3 = false, run_sweep_w2 = false, run_sweep_r5 = false, run_ab_r6 = false, run_ab_r7 = false;
+    bool run_parity = false, run_bench = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false, run_sweep_r3 = false, run_sweep_w2 = false, run_sweep_r5 = false, run_ab_r6 = false, run_ab_r7 = false, run_ab_r8 = false;
     std::string dump_in_ids, dump_out_logits;
     int draft_k = 7;
     int use_q4 = 1;
@@ -43,13 +43,14 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--sweep-r5")) run_sweep_r5 = true;
         else if (!std::strcmp(argv[i], "--ab-r6")) run_ab_r6 = true;
         else if (!std::strcmp(argv[i], "--ab-r7")) run_ab_r7 = true;
+        else if (!std::strcmp(argv[i], "--ab-r8")) run_ab_r8 = true;
         else if (!std::strcmp(argv[i], "--dump-logits") && i + 2 < argc) { dump_in_ids = argv[++i]; dump_out_logits = argv[++i]; }
         else if (!std::strcmp(argv[i], "--draft-k") && i + 1 < argc) draft_k = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--bf16-head")) use_q4 = 0;
         else if (!std::strcmp(argv[i], "--bf16-dspark")) use_q4_layers = 0;
         else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
     }
-    if (!run_parity && !run_bench && !run_prefill && !run_c4 && !run_profile && !run_sweep && !run_sweep_r3 && !run_sweep_w2 && !run_sweep_r5 && !run_ab_r6 && !run_ab_r7 && dump_in_ids.empty()) {
+    if (!run_parity && !run_bench && !run_prefill && !run_c4 && !run_profile && !run_sweep && !run_sweep_r3 && !run_sweep_w2 && !run_sweep_r5 && !run_ab_r6 && !run_ab_r7 && !run_ab_r8 && dump_in_ids.empty()) {
         run_parity = true;
         run_bench = true;
     }
@@ -810,6 +811,91 @@ int main(int argc, char** argv) {
                    c.lbl, tot / td, eng.stats.total_ms / std::max<uint64_t>(1, eng.stats.spec_cycles),
                    mt, ct, mt_solo, std::min(solo_ref.size(), dsp_ids[0].size()),
                    ref_ids[0][7], dsp_ids[0][7], solo_ref[7]);
+        }
+    }
+
+    if (run_ab_r8) {
+        const std::vector<uint32_t> code_prompt = {
+            200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004,
+            3711, 149878, 152743, 150131, 196997, 31417, 62, 97534, 7, 97534, 8, 63,
+            149890, 159490, 82, 150053, 125617, 164999, 11, 149899, 150227, 167623, 82, 11,
+            149878, 156469, 1485, 149880, 150396, 193509, 152408, 13, 151737, 150130, 13, 200010
+        };
+        printf("\n=== MOVE 37 R8C-1: M=16..32 grp4 vs 2-BM NAX THRESHOLD (DIVERSE TOKENS!) ===\n");
+        for (uint32_t M_t : {16u, 20u, 24u, 28u, 32u}) {
+            std::vector<uint32_t> toks_m(M_t);
+            for (uint32_t i = 0; i < M_t; ++i) toks_m[i] = 1500u + (i * 977u) % 45000u;
+            double ms_grp4 = 0.0, ms_nax = 0.0;
+            uint32_t top_g = 0, top_n = 0;
+            for (int mode = 0; mode < 2; ++mode) {
+                eng.moe_grp4_max_m = (mode == 0) ? 32u : 15u;
+                eng.reset_slot(0);
+                auto tm0 = std::chrono::steady_clock::now();
+                uint32_t t = eng.prefill(0, toks_m.data(), M_t, 0.0f, 1.0f, 0, false);
+                double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count();
+                if (mode == 0) { ms_grp4 = dt; top_g = t; } else { ms_nax = dt; top_n = t; }
+            }
+            printf("  [M=%2u] grp4=%6.2fms vs 2BM_NAX=%6.2fms (%.2fx) | top1_eq=%d\n",
+                   M_t, ms_grp4, ms_nax, ms_grp4 / std::max(ms_nax, 0.1), (top_g == top_n) ? 1 : 0);
+        }
+        eng.moe_grp4_max_m = 32u;
+
+        printf("\n=== MOVE 37 R8C-2: DIVERSE 64-STREAM c32 & c64 (NO CLONING! Batched AR vs DSpark) ===\n");
+        std::vector<std::vector<uint32_t>> div_prompts(64);
+        for (uint32_t s = 0; s < 64u; ++s) {
+            div_prompts[s] = {200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004};
+            for (uint32_t j = 0; j < 18u; ++j) {
+                div_prompts[s].push_back(1200u + ((s * 313u + j * 997u) % 40000u));
+            }
+            div_prompts[s].push_back(200010u);
+        }
+        for (uint32_t nc : {32u, 64u}) {
+            std::vector<uint32_t> slots(nc), toks(nc), out_ar(nc);
+            std::vector<float> temps(nc, 0.0f), topps(nc, 1.0f);
+            std::vector<int> topks(nc, 0);
+            std::vector<const uint32_t*> ptrs(nc);
+            std::vector<uint32_t> lens(nc);
+            for (uint32_t s = 0; s < nc; ++s) {
+                slots[s] = s; ptrs[s] = div_prompts[s].data(); lens[s] = (uint32_t)div_prompts[s].size();
+            }
+            for (uint32_t gm : {32u, 16u}) {
+                if (nc == 64u && gm == 16u) continue;
+                eng.moe_grp4_max_m = gm;
+                for (uint32_t s = 0; s < nc; ++s) eng.reset_slot(s);
+                eng.prefill_batch(slots.data(), ptrs.data(), lens.data(), nc, temps.data(), topps.data(), topks.data(), false, toks.data());
+                auto tar0 = std::chrono::steady_clock::now();
+                for (int st = 0; st < 16; ++st) {
+                    eng.decode_step_batch(slots.data(), toks.data(), nc, temps.data(), topps.data(), topks.data(), out_ar.data());
+                    for (uint32_t s = 0; s < nc; ++s) toks[s] = out_ar[s];
+                }
+                double tar_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tar0).count();
+                printf("  [c%-2u DIVERSE AR (gm=%2u)] %6.2f agg (%5.2f/s) | %.2fms/step\n",
+                       nc, gm, (nc * 16.0) / tar_s, 16.0 / tar_s, tar_s * 1000.0 / 16.0);
+            }
+            eng.moe_grp4_max_m = 32u;
+            for (int mm : (nc == 32u ? std::vector<int>{80} : std::vector<int>{96, 112, 128})) {
+                eng.use_q4_r8_nax = true; eng.use_q4_r8_m128 = true; eng.use_mk_b16 = true; eng.use_batched_kappa_f = true;
+                eng.ar_bypass_min_c = 0;
+                if (nc == 32u) eng.c32_max_m = mm; else eng.c64_max_m = mm;
+                for (uint32_t s = 0; s < nc; ++s) eng.reset_slot(s);
+                eng.prefill_batch(slots.data(), ptrs.data(), lens.data(), nc, temps.data(), topps.data(), topks.data(), true, toks.data());
+                eng.stats.reset();
+                auto td0 = std::chrono::steady_clock::now();
+                uint32_t tot = 0, target = nc * 16u;
+                while (tot < target) {
+                    uint32_t em[ink2::Inkling2Engine::MAX_SLOTS][8] = {}, cnt[ink2::Inkling2Engine::MAX_SLOTS] = {};
+                    eng.decode_step_dspark_batch(slots.data(), toks.data(), nc, temps.data(), topps.data(), topks.data(), em, cnt);
+                    for (uint32_t s = 0; s < nc; ++s) {
+                        for (uint32_t j = 0; j < cnt[s]; ++j) toks[s] = em[s][j];
+                        tot += cnt[s];
+                    }
+                }
+                double td = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+                printf("  [c%-2u DIVERSE DSpark m%3d] %6.2f agg (%5.2f/s) | ver=%5.2fms prop=%5.2fms\n",
+                       nc, mm, tot / td, (tot / (double)nc) / td,
+                       eng.stats.total_ms / std::max<uint64_t>(1, eng.stats.spec_cycles),
+                       eng.stats.dspark_prop_ms / std::max<uint64_t>(1, eng.stats.spec_cycles));
+            }
         }
     }
 

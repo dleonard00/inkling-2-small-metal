@@ -100,6 +100,7 @@ public:
         }
         slabs_.push_back(b);
         offsets_.push_back(aligned);
+        touched_bytes_.push_back(0);
         slab_banks_.push_back(want_bank);
         total_bytes_ += aligned;
         bank_bytes_ += aligned;
@@ -127,15 +128,17 @@ public:
 
     void first_touch_slab(size_t i, MMPipeline* first_touch_pso, MMArgTable* at) {
         if (!first_touch_pso || i >= slabs_.size()) return;
+        size_t start_b = (touched_bytes_[i] + 16383ull) & ~16383ull;
         size_t used = offsets_[i];
-        if (used == 0) return;
+        if (used <= start_b) return;
+        size_t rem_b = used - start_b;
         struct FirstTouchParams {
             uint64_t num_u64;
             uint32_t num_pages;
             uint32_t num_tgs;
         };
-        uint64_t num_u64 = used / 8ull;
-        uint32_t num_pages = static_cast<uint32_t>((used + 16383ull) / 16384ull);
+        uint64_t num_u64 = rem_b / 8ull;
+        uint32_t num_pages = static_cast<uint32_t>((rem_b + 16383ull) / 16384ull);
         uint32_t num_tgs = (num_pages + 255u) / 256u;
         FirstTouchParams p{num_u64, num_pages, num_tgs};
 
@@ -143,12 +146,13 @@ public:
         mm_enc_begin(ctx_);
         mm_enc_set_pipeline(ctx_, first_touch_pso);
         uint64_t p_addr = mm_push_constants(ctx_, &p, sizeof(p));
-        mm_argtable_set_addr(at, 0, mm_buf_gpu_addr(slabs_[i]));
+        mm_argtable_set_addr(at, 0, mm_buf_gpu_addr(slabs_[i]) + start_b);
         mm_argtable_set_addr(at, 1, p_addr);
         mm_enc_set_argtable(ctx_, at);
         mm_enc_dispatch_tg(ctx_, num_tgs, 1, 1, 256, 1, 1);
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
+        touched_bytes_[i] = used;
     }
 
     int find_slab_index(MMBuffer* b) const {
@@ -171,6 +175,7 @@ private:
     size_t bank_hint_ = 0;
     std::vector<MMBuffer*> slabs_;
     std::vector<size_t> offsets_;
+    std::vector<size_t> touched_bytes_;
     std::vector<int> slab_banks_;
     size_t total_bytes_ = 0;
     size_t total_slab_bytes_ = 0;

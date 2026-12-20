@@ -30,7 +30,8 @@ static constexpr uint32_t HD = 128;
 static constexpr uint32_t D_REL = 16;
 static constexpr uint32_t REL_EXT = 1024;
 static constexpr uint32_t SWA_WIN = 1024;
-static constexpr uint32_t SWA_RING = 7168; // >= MAX_M(6144) + SWA_WIN(1024) -> keeps mid_sorted SLC-hot!
+static constexpr uint32_t SWA_RING = 1536;    // Move 37 R8: >= SWA_WIN(1024)+512 (saves 59 GiB accelerator wired RAM on MAX_SLOTS=64!)
+static constexpr uint32_t SWA_PF_RING = 7168; // >= MAX_M(6144)+SWA_WIN(1024) shared 28 MB scratch reused across all 40 local layers!
 static constexpr uint32_t DSP_CTX_RING = 2048; // >= SWA_WIN(1024) + tail(64) -> zero DSpark ctx ring overwrite on checkpoint prefill!
 static constexpr uint32_t N_EXPERTS = 384;
 static constexpr uint32_t TOP_K = 8;
@@ -558,11 +559,22 @@ public:
 
             for (uint32_t v0 = 0; v0 < VOCAB; v0 += CHUNK) {
                 uint32_t vc = std::min(CHUNK, VOCAB - v0);
-                // Convert chunk to F32
-                for (uint32_t i = 0; i < vc; ++i) {
-                    const uint16_t* src = unemb + (size_t)(v0 + i) * H;
-                    float* dst = head_f32.data() + (size_t)i * H;
-                    for (uint32_t k = 0; k < H; ++k) dst[k] = bf16_to_f32(src[k]);
+                // Parallel 8-thread BF16 -> F32 conversion (Move 37 R8 boot acceleration!)
+                {
+                    constexpr uint32_t CT = 8u;
+                    std::vector<std::thread> cth;
+                    cth.reserve(CT);
+                    for (uint32_t t = 0; t < CT; ++t) {
+                        uint32_t i0 = (vc * t) / CT, i1 = (vc * (t + 1u)) / CT;
+                        cth.emplace_back([&, i0, i1]() {
+                            for (uint32_t i = i0; i < i1; ++i) {
+                                const uint16_t* src = unemb + (size_t)(v0 + i) * H;
+                                float* dst = head_f32.data() + (size_t)i * H;
+                                for (uint32_t k = 0; k < H; ++k) dst[k] = bf16_to_f32(src[k]);
+                            }
+                        });
+                    }
+                    for (auto& th : cth) th.join();
                 }
                 // out_w [vc, 256] = head_f32 [vc, H] @ proj_f32 [H, 256]
                 cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
@@ -574,11 +586,22 @@ public:
                 cblas_sgemv(CblasRowMajor, CblasNoTrans,
                             (int)vc, (int)H, 1.0f, head_f32.data(), (int)H,
                             bias_f32.data(), 1, 0.0f, out_b.data(), 1);
-                for (uint32_t i = 0; i < vc; ++i) {
-                    fb[v0 + i] = f32_to_bf16(out_b[i]);
-                    for (uint32_t r = 0; r < DSP_RANK; ++r) {
-                        fw_t[(size_t)r * VOCAB + (v0 + i)] = f32_to_bf16(out_w[(size_t)i * DSP_RANK + r]);
+                {
+                    constexpr uint32_t CT = 8u;
+                    std::vector<std::thread> cth;
+                    cth.reserve(CT);
+                    for (uint32_t t = 0; t < CT; ++t) {
+                        uint32_t i0 = (vc * t) / CT, i1 = (vc * (t + 1u)) / CT;
+                        cth.emplace_back([&, i0, i1]() {
+                            for (uint32_t i = i0; i < i1; ++i) {
+                                fb[v0 + i] = f32_to_bf16(out_b[i]);
+                                for (uint32_t r = 0; r < DSP_RANK; ++r) {
+                                    fw_t[(size_t)r * VOCAB + (v0 + i)] = f32_to_bf16(out_w[(size_t)i * DSP_RANK + r]);
+                                }
+                            }
+                        });
                     }
+                    for (auto& th : cth) th.join();
                 }
             }
             // Quantize fold_w_t [256, VOCAB] -> int8 fold_w_q8 across 8 threads (51 MB -> fits 100% inside M5 Ultra SLC!)

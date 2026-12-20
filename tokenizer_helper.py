@@ -18,9 +18,14 @@ def main():
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     full_cache: OrderedDict[str, list[int]] = OrderedDict()
     pref_cache: OrderedDict[str, list[int]] = OrderedDict()
-    MAX_CACHE = 32
+    msg_cache: OrderedDict[str, list[int]] = OrderedDict()
+    last_rendered_str = ""
+    last_rendered_ids: list[int] = []
+    last_rendered_offsets: list[tuple[int, int]] = []
+    MAX_CACHE = 64
 
     def encode_cached(rendered: str) -> list[int]:
+        nonlocal last_rendered_str, last_rendered_ids, last_rendered_offsets
         hit = full_cache.get(rendered)
         if hit is not None:
             full_cache.move_to_end(rendered)
@@ -43,12 +48,46 @@ def main():
                     if len(pref_cache) > MAX_CACHE:
                         pref_cache.popitem(last=False)
                     ids = p_ids + t_ids
+            # Offset-mapped 36x LCP fallback for long prompts without a cached turn boundary
+            if ids is None and len(last_rendered_str) >= 1024 and last_rendered_offsets:
+                lim = min(len(rendered), len(last_rendered_str))
+                lo, hi = 0, lim
+                while lo < hi:
+                    mid = (lo + hi + 1) >> 1
+                    if rendered[:mid] == last_rendered_str[:mid]:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                if lo >= 1024:
+                    # Find last token strictly before LCP char offset lo (leave 2-tok BPE merge safety margin)
+                    k_idx = 0
+                    t_lo, t_hi = 0, len(last_rendered_offsets)
+                    while t_lo < t_hi:
+                        tm = (t_lo + t_hi) >> 1
+                        if last_rendered_offsets[tm][1] <= lo:
+                            t_lo = tm + 1
+                        else:
+                            t_hi = tm
+                    k_idx = max(0, t_lo - 2)
+                    if k_idx >= 256:
+                        char_cut = last_rendered_offsets[k_idx - 1][1]
+                        ids = last_rendered_ids[:k_idx] + tok.encode(rendered[char_cut:], add_special_tokens=False)
         if ids is None:
-            ids = tok.encode(rendered, add_special_tokens=False)
+            if len(rendered) >= 1024 and getattr(tok, "is_fast", False):
+                enc = tok(rendered, add_special_tokens=False, return_offsets_mapping=True)
+                ids = enc["input_ids"]
+                last_rendered_str = rendered
+                last_rendered_ids = ids
+                last_rendered_offsets = enc["offset_mapping"]
+            else:
+                ids = tok.encode(rendered, add_special_tokens=False)
         full_cache[rendered] = ids
         if len(full_cache) > MAX_CACHE:
             full_cache.popitem(last=False)
         return ids
+
+    def get_msg_cache_key(endpoint: str, msgs, eff, tools) -> str:
+        return json.dumps([endpoint, msgs, eff, tools], separators=(",", ":"), sort_keys=True)
 
     sys.stdout.write("READY\n")
     sys.stdout.flush()
@@ -121,11 +160,19 @@ def main():
                                     "parameters": t.get("input_schema", {}),
                                 },
                             })
-                kwargs = {"tokenize": False, "add_generation_prompt": True, "reasoning_effort": eff}
-                if tools:
-                    kwargs["tools"] = tools
-                rendered = tok.apply_chat_template(msgs, **kwargs)
-                ids = encode_cached(rendered)
+                mkey = get_msg_cache_key("anthropic", msgs, eff, tools)
+                ids = msg_cache.get(mkey)
+                if ids is not None:
+                    msg_cache.move_to_end(mkey)
+                else:
+                    kwargs = {"tokenize": False, "add_generation_prompt": True, "reasoning_effort": eff}
+                    if tools:
+                        kwargs["tools"] = tools
+                    rendered = tok.apply_chat_template(msgs, **kwargs)
+                    ids = encode_cached(rendered)
+                    msg_cache[mkey] = ids
+                    if len(msg_cache) > MAX_CACHE:
+                        msg_cache.popitem(last=False)
                 stop = body.get("stop_sequences") or []
                 if isinstance(stop, str):
                     stop = [stop]
@@ -137,14 +184,22 @@ def main():
                 eff = body.get("reasoning_effort", ctk.get("reasoning_effort", "high"))
                 if body.get("enable_thinking") is False or ctk.get("enable_thinking") is False:
                     eff = "none"
-                kwargs = {"tokenize": False, "add_generation_prompt": True}
-                if eff is not None:
-                    kwargs["reasoning_effort"] = eff
                 tools = body.get("tools")
-                if tools:
-                    kwargs["tools"] = tools
-                rendered = tok.apply_chat_template(messages, **kwargs)
-                ids = encode_cached(rendered)
+                mkey = get_msg_cache_key("openai", messages, eff, tools)
+                ids = msg_cache.get(mkey)
+                if ids is not None:
+                    msg_cache.move_to_end(mkey)
+                else:
+                    kwargs = {"tokenize": False, "add_generation_prompt": True}
+                    if eff is not None:
+                        kwargs["reasoning_effort"] = eff
+                    if tools:
+                        kwargs["tools"] = tools
+                    rendered = tok.apply_chat_template(messages, **kwargs)
+                    ids = encode_cached(rendered)
+                    msg_cache[mkey] = ids
+                    if len(msg_cache) > MAX_CACHE:
+                        msg_cache.popitem(last=False)
                 stop = body.get("stop") or []
                 if isinstance(stop, str):
                     stop = [stop]

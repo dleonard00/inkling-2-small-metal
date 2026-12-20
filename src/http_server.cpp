@@ -346,7 +346,7 @@ struct InklingTokenState {
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    uint32_t toks[64] = {};
+    uint32_t toks[128] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -398,7 +398,7 @@ struct ActiveSlot {
 
 class NativeEngineWorker {
 public:
-    static constexpr uint32_t MAX_ACTIVE = Inkling2Engine::MAX_SLOTS; // 32 elastic slots (c32@8K, c16@16K, c8@32K!)
+    static constexpr uint32_t MAX_ACTIVE = Inkling2Engine::MAX_SLOTS; // 64 elastic slots (c64@4K, c32@8K, c16@16K, c8@32K!)
 
     Inkling2Engine* eng = nullptr;
     bool enable_dspark = true;
@@ -414,6 +414,17 @@ public:
     std::vector<uint32_t> prefix_tokens;
     uint32_t prefix_slot = MAX_ACTIVE - 1u;
     uint32_t prefix_span = 0u;
+    // Move 37 R8: Zero-Cost <5 ms Exact-Repeat Prefix Cache (0.00 GiB extra GPU KV RAM!)
+    std::vector<uint32_t> exact_tokens;
+    uint32_t exact_slot = 0u;
+    uint32_t exact_span = 0u;
+    Inkling2Engine::ExactStateSnap exact_snap;
+    bool exact_valid = false;
+    // Fast-path greedy visible-prefix snapshot (covers <|message_model|><|content_text|> + first visible cycle!)
+    Inkling2Engine::ExactStateSnap exact_vis_snap;
+    std::vector<uint32_t> exact_vis_toks;
+    bool exact_vis_valid = false;
+    bool exact_vis_armed = false;
     std::thread worker_thread;
 
     // Lock-free atomic stats snapshots for /health
@@ -501,39 +512,47 @@ public:
         return false;
     }
 
-    static uint32_t span_mask(uint32_t base, uint32_t span) {
-        if (span == 0u || base >= MAX_ACTIVE) return 0u;
-        if (span >= MAX_ACTIVE) return ~0u;
-        return ((1u << span) - 1u) << base;
+    static uint64_t span_mask(uint32_t base, uint32_t span) {
+        if (span == 0u || base >= MAX_ACTIVE) return 0ull;
+        if (span >= MAX_ACTIVE || base + span >= 64u) {
+            uint64_t m = 0ull;
+            for (uint32_t i = 0u; i < span && base + i < MAX_ACTIVE; ++i) m |= (1ull << (base + i));
+            return m;
+        }
+        return ((1ull << span) - 1ull) << base;
     }
 
     static uint32_t req_span(uint32_t plen, int max_toks) {
         uint32_t tot = plen + (uint32_t)std::clamp(max_toks, 1, 16384);
         uint32_t sp = (tot + Inkling2Engine::UNIT_GLOBAL_CTX - 1u) / Inkling2Engine::UNIT_GLOBAL_CTX;
-        return std::clamp(sp, 1u, 4u);
+        return std::clamp(sp, 1u, 8u);
     }
 
-    uint32_t active_mask() const {
-        uint32_t m = 0u;
+    uint64_t active_mask() const {
+        uint64_t m = 0ull;
         for (const auto& kv : active) m |= span_mask(kv.first, kv.second.span);
         return m;
     }
 
     uint32_t free_slot_count() const {
-        uint32_t m = active_mask();
+        uint64_t m = active_mask();
         uint32_t cnt = 0u;
-        for (uint32_t s = 0u; s < MAX_ACTIVE; ++s) if (!(m & (1u << s))) cnt++;
+        for (uint32_t s = 0u; s < MAX_ACTIVE; ++s) if (!(m & (1ull << s))) cnt++;
         return cnt;
     }
 
-    int alloc_contiguous_slots(uint32_t span, uint32_t extra_reserved) const {
-        uint32_t used = active_mask() | extra_reserved;
-        uint32_t pfx_m = (prefix_span > 0u) ? span_mask(prefix_slot, prefix_span) : 0u;
+    int alloc_contiguous_slots(uint32_t span, uint64_t extra_reserved) const {
+        uint64_t used = active_mask() | extra_reserved;
+        uint64_t pfx_m = (prefix_span > 0u) ? span_mask(prefix_slot, prefix_span) : 0ull;
+        uint64_t ex_m  = (exact_valid && exact_span > 0u) ? span_mask(exact_slot, exact_span) : 0ull;
         for (uint32_t s = 0u; s + span <= MAX_ACTIVE; ++s) {
-            if ((span_mask(s, span) & (used | pfx_m)) == 0u) return (int)s;
+            if ((span_mask(s, span) & (used | pfx_m | ex_m)) == 0ull) return (int)s;
         }
         for (uint32_t s = 0u; s + span <= MAX_ACTIVE; ++s) {
-            if ((span_mask(s, span) & used) == 0u) return (int)s;
+            if ((span_mask(s, span) & (used | pfx_m)) == 0ull) return (int)s;
+        }
+        for (uint32_t s = 0u; s + span <= MAX_ACTIVE; ++s) {
+            if ((span_mask(s, span) & used) == 0ull) return (int)s;
         }
         return -1;
     }
@@ -565,14 +584,14 @@ public:
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
 
-                // Move 37 R5/R7: Zero-Penalty TokGuard Burst Coalescing (packs ALL c2..c32 simultaneous bursts into ONE prefill_batch!)
+                // Move 37 R8: Zero-Penalty TokGuard Burst Coalescing (packs ALL c2..c64 simultaneous bursts into ONE prefill_batch!)
                 uint32_t free_cnt = free_slot_count();
                 uint32_t oc = open_conns.load(std::memory_order_acquire);
                 uint32_t target_bat = std::min(free_cnt, std::max(oc, 1u));
                 if (pending.size() < free_cnt &&
                     (inflight_tok.load(std::memory_order_acquire) > 0u || (active.empty() && pending.size() < target_bat))) {
                     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
-                        inflight_tok.load(std::memory_order_acquire) > 0u ? 28 : 4);
+                        inflight_tok.load(std::memory_order_acquire) > 0u ? 60 : 6);
                     while (!stop_flag.load() && pending.size() < free_cnt) {
                         uint32_t itok = inflight_tok.load(std::memory_order_acquire);
                         uint32_t cur_oc = open_conns.load(std::memory_order_acquire);
@@ -619,15 +638,21 @@ public:
                 int topks[MAX_ACTIVE] = {};
                 uint32_t first_toks[MAX_ACTIVE] = {};
 
-                uint32_t reserved_mask = 0u;
+                uint64_t reserved_mask = 0ull;
                 for (uint32_t r = 0u; r < n_b; ++r) {
                     int s_alloc = alloc_contiguous_slots(1u, reserved_mask);
                     uint32_t sid = (s_alloc >= 0) ? (uint32_t)s_alloc : 0u;
-                    reserved_mask |= (1u << sid);
+                    reserved_mask |= (1ull << sid);
                     sids[r] = sid;
-                    if (prefix_span > 0u && (span_mask(sid, 1u) & span_mask(prefix_slot, prefix_span)) != 0u) {
+                    if (prefix_span > 0u && (span_mask(sid, 1u) & span_mask(prefix_slot, prefix_span)) != 0ull) {
                         prefix_tokens.clear();
                         prefix_span = 0u;
+                    }
+                    if (exact_valid && exact_span > 0u && (span_mask(sid, 1u) & span_mask(exact_slot, exact_span)) != 0ull) {
+                        exact_valid = false;
+                        exact_vis_valid = false;
+                        exact_vis_armed = false;
+                        exact_tokens.clear();
                     }
                     const auto& pids = batch[r]->prompt_ids;
                     uint32_t plen = (uint32_t)pids.size();
@@ -673,16 +698,66 @@ public:
             const auto& pids = req->prompt_ids;
             uint32_t plen = (uint32_t)pids.size();
             uint32_t span = req_span(plen, req->max_tokens);
-            int free_slot = alloc_contiguous_slots(span, 0u);
+
+            // Move 37 R8: Zero-Cost <5 ms Exact-Repeat Prefix Cache Hit (0 GPU forward, 0 KV copy, 0.00 GiB extra KV RAM!)
+            if (exact_valid && exact_span >= span && plen == exact_tokens.size() &&
+                std::memcmp(pids.data(), exact_tokens.data(), plen * sizeof(uint32_t)) == 0 &&
+                (active_mask() & span_mask(exact_slot, exact_span)) == 0ull) {
+                uint32_t sid = exact_slot;
+                if (req->temperature <= 0.0f && exact_vis_valid && !exact_vis_toks.empty()) {
+                    // Instant visible-SSE exact repeat (restores state right after first visible cycle in 0.12 ms!)
+                    eng->restore_exact_snapshot(sid, exact_vis_snap, pids.data(), plen, 0.0f, 1.0f, 0);
+                    eng->slot_hist[sid] = pids;
+                    eng->slot_prompt_len[sid] = plen;
+                    eng->hist_append(sid, exact_vis_toks.data(), (uint32_t)exact_vis_toks.size());
+                    ActiveSlot sl;
+                    sl.slot_id = sid;
+                    sl.span = exact_span;
+                    sl.req = req;
+                    sl.prompt_tokens = plen;
+                    sl.cached_tokens = plen;
+                    sl.gen_tokens = 0;
+                    sl.last_tok = exact_vis_toks.back();
+                    sl.dspark_ready = enable_dspark;
+                    bool done_now = handle_tokens(sl, exact_vis_toks.data(), (int)exact_vis_toks.size());
+                    sync_stats();
+                    if (!done_now) active[sid] = std::move(sl);
+                    continue;
+                }
+                if (req->temperature > 0.0f) eng->rng.seed((uint32_t)req->seed);
+                uint32_t first_tok = eng->restore_exact_snapshot(
+                    sid, exact_snap, pids.data(), plen, req->temperature, req->top_p, req->top_k);
+                ActiveSlot sl;
+                sl.slot_id = sid;
+                sl.span = exact_span;
+                sl.req = req;
+                sl.prompt_tokens = plen;
+                sl.cached_tokens = plen;
+                sl.gen_tokens = 0;
+                sl.last_tok = first_tok;
+                sl.dspark_ready = enable_dspark;
+                bool done_now = handle_tokens(sl, &first_tok, 1);
+                sync_stats();
+                if (!done_now) active[sid] = std::move(sl);
+                continue;
+            }
+
+            int free_slot = alloc_contiguous_slots(span, 0ull);
             if (free_slot < 0) {
                 std::lock_guard<std::mutex> lk(pend_mu);
                 pending.push_front(req);
                 break;
             }
             uint32_t sid = (uint32_t)free_slot;
-            if (prefix_span > 0u && (span_mask(sid, span) & span_mask(prefix_slot, prefix_span)) != 0u) {
+            if (prefix_span > 0u && (span_mask(sid, span) & span_mask(prefix_slot, prefix_span)) != 0ull) {
                 prefix_tokens.clear();
                 prefix_span = 0u;
+            }
+            if (exact_valid && exact_span > 0u && (span_mask(sid, span) & span_mask(exact_slot, exact_span)) != 0ull) {
+                exact_valid = false;
+                exact_vis_valid = false;
+                exact_vis_armed = false;
+                exact_tokens.clear();
             }
 
             uint32_t cached = 0;
@@ -720,10 +795,10 @@ public:
                 }
                 uint32_t cand_len = (turn_save > 0u) ? turn_save : (plen - 32u);
                 if (cand_len >= 256u) {
-                    uint32_t psp = std::clamp((cand_len + Inkling2Engine::UNIT_GLOBAL_CTX - 1u) / Inkling2Engine::UNIT_GLOBAL_CTX, 1u, 4u);
+                    uint32_t psp = std::clamp((cand_len + Inkling2Engine::UNIT_GLOBAL_CTX - 1u) / Inkling2Engine::UNIT_GLOBAL_CTX, 1u, 8u);
                     uint32_t pb = MAX_ACTIVE - psp;
-                    uint32_t busy = active_mask() | span_mask(sid, span);
-                    if ((span_mask(pb, psp) & busy) == 0u) {
+                    uint64_t busy = active_mask() | span_mask(sid, span);
+                    if ((span_mask(pb, psp) & busy) == 0ull) {
                         save_len = cand_len;
                         save_pbase = pb;
                         save_pspan = psp;
@@ -758,6 +833,25 @@ public:
                 prefix_slot = save_pbase;
                 prefix_span = save_pspan;
                 prefix_tokens.assign(pids.begin(), pids.begin() + save_len);
+                // Capture Exact-Repeat snapshot (0.25 ms, AFTER token 0 streamed -> 0.0 ms TTFT overhead on cold request!)
+                eng->capture_exact_snapshot(sid, plen, first_tok, exact_snap);
+                exact_slot = sid;
+                exact_span = span;
+                exact_tokens = pids;
+                exact_valid = true;
+                exact_vis_valid = false;
+                exact_vis_toks = {first_tok};
+                exact_vis_armed = (req->temperature <= 0.0f && first_tok >= 200000u && !done_now);
+            } else if (plen >= 512u && cached > 0u) {
+                // Also allow exact repeat of a warm-cached long prompt!
+                eng->capture_exact_snapshot(sid, plen, first_tok, exact_snap);
+                exact_slot = sid;
+                exact_span = span;
+                exact_tokens = pids;
+                exact_valid = true;
+                exact_vis_valid = false;
+                exact_vis_toks = {first_tok};
+                exact_vis_armed = (req->temperature <= 0.0f && first_tok >= 200000u && !done_now);
             }
             sync_stats();
             if (!done_now) {
@@ -799,7 +893,28 @@ public:
                         sid, sl.last_tok, sl.req->temperature, sl.req->top_p, sl.req->top_k
                     );
                     sync_stats();
-                    if (em.empty() || handle_tokens(sl, em.data(), (int)em.size())) {
+                    bool req_done = (em.empty() || handle_tokens(sl, em.data(), (int)em.size()));
+                    if (exact_valid && exact_vis_armed && sid == exact_slot && !em.empty()) {
+                        bool has_vis = false;
+                        for (uint32_t t : em) {
+                            exact_vis_toks.push_back(t);
+                            if (t < 200000u) has_vis = true;
+                        }
+                        if (has_vis && exact_vis_toks.size() <= 16u) {
+                            eng->capture_exact_snapshot(sid, eng->slot_pos[sid], exact_vis_toks.back(), exact_vis_snap);
+                            exact_vis_valid = true;
+                            exact_vis_armed = false;
+                        } else if (exact_vis_toks.size() > 16u || req_done) {
+                            exact_vis_armed = false;
+                        }
+                    }
+                    if (exact_valid && sid == exact_slot && sl.gen_tokens >= 480u) {
+                        exact_valid = false;
+                        exact_vis_valid = false;
+                        exact_vis_armed = false;
+                        exact_tokens.clear();
+                    }
+                    if (req_done) {
                         active.erase(sid);
                     }
                 } else {
