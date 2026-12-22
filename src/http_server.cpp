@@ -339,6 +339,15 @@ struct InklingTokenState {
             tool_detok.clear();
         }
     }
+
+    void finalize(std::string& out_think, std::string& out_text) {
+        flush_current(out_think, out_text);
+        if (mode == TOOL_JSON && !tool_buf.empty()) {
+            completed_tool_jsons.push_back(tool_buf);
+            tool_buf.clear();
+        }
+        mode = IDLE;
+    }
 };
 
 // ============================================================================
@@ -1192,6 +1201,7 @@ static std::string format_tool_calls_json(const std::vector<std::string>& raw_ca
             }
         }
         size_t ap = rc.find("\"args\"");
+        if (ap == std::string::npos) ap = rc.find("\"arguments\"");
         if (ap != std::string::npos) {
             size_t col = rc.find(':', ap);
             if (col != std::string::npos) {
@@ -1319,7 +1329,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
             } else {
                 finish_reason = ev.finish_length ? "length" : "stop";
                 std::string dt, dc;
-                tstate.flush_current(dt, dc);
+                tstate.finalize(dt, dc);
                 if (!dt.empty() || !dc.empty()) {
                     std::string f = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                         std::to_string(created) + ",\"model\":\"" + esc_model + "\",\"choices\":[{\"index\":0,\"delta\":{";
@@ -1376,7 +1386,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
             if (hit_stop) { finish_reason = "stop"; break; }
         } else {
             finish_reason = ev.finish_length ? "length" : "stop";
-            tstate.flush_current(reasoning_acc, content_acc);
+            tstate.finalize(reasoning_acc, content_acc);
             break;
         }
     }
