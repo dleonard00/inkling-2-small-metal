@@ -1,5 +1,7 @@
 # inkling2-small-metal
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A bare-metal C++20 and Apple Metal 4.1 inference engine and local HTTP server for **[Thinking Machines Inkling-2-Small](https://huggingface.co/thinking-machines/Inkling-2-Small)**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model's untouched native mixed-precision weights (4-bit `NVFP4` layers 0–39, 8-bit `MXFP8` layers 40–47, full 16-bit `BF16` dense layers, output head, and conversation memory cache, plus the bundled `DSpark` speculative predictor) — outperforming a stock server running a lossy 4-bit requantized checkpoint while keeping **100% native output quality**.
 
 ## Performance at a Glance
@@ -114,4 +116,4 @@ curl -s http://127.0.0.1:8116/v1/messages \
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)). Model weights remain subject to their respective upstream licenses.
