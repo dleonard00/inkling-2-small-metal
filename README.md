@@ -15,13 +15,15 @@ All numbers below were measured live over HTTP on a single Apple M5 Ultra Mac St
 | **Weight & Output Precision** | Lossy 4.55-bit (98.8% top-1 match) | **100% Untouched Native Precision** | **Zero quality loss** (100% bit-exact) |
 | **Cold Start Time** | 113.7 s | **34.3 s** | **3.31× faster startup** |
 | **Single-User Speed (6-prompt median)** | 64.0 tokens/s (78.7 peak) | **82.0 tokens/s** (106.4 peak, 95.2 direct) | **+28% median / +35% peak** |
-| **Single-User Creative (temperature 0.6)** | — | **82.8 tokens/s** (105.5 peak) | Exact lossless speculative sampling |
+| **Single-User Creative (temperature 0.6)** | Not measured on `oQ4e` *(native `oMLX`: 51–54)* | **82.8 tokens/s** (105.5 peak) | **1.5×–1.6×** vs native `oMLX`, exact lossless sampling |
 | **Thinking Mode** | 63.3 tokens/s | **69.9 tokens/s** | **+10% faster**, full reasoning blocks |
-| **Code & File Editing (prompt-lookup)** | — | **194.1 tokens/s** | **100% bit-exact** verbatim editing |
-| **32 / 64 Simultaneous Users (combined)** | — | **654.6 / 910.8 tokens/s** (489.6 / 759.3 end-to-end) | Scales cleanly to **64 live users** |
-| **4K / 16K Cold Prompt Reading** | 1,269 / — tokens/s | **2,065 / 2,201 tokens/s** (2,427 / 2,369 direct) | **+63% HTTP / +91% direct** at 4K (3/3 16K needle) |
-| **4K / 16K Repeat Prompt Latency** | — | **1.4 ms / 2.2 ms** exact (**213 / 238 ms** tail-edit) | **Up to 3,334× faster** than cold 16K |
+| **Code & File Editing (prompt-lookup)** | No prompt-lookup *(~64.0 `oQ4e` decode)* | **194.1 tokens/s** | **3.0× faster** than `oQ4e` decode, 100% bit-exact |
+| **32 / 64 Simultaneous Users (combined)** | Capped (`--max-concurrent-requests 4`, queue 32) | **654.6 / 910.8 tokens/s** (489.6 / 759.3 end-to-end) | Scales cleanly to **64 live users** (0 queue drops) |
+| **4K / 16K Cold Prompt Reading** | 1,269 *(4K `oQ4e`)* / 1,121–1,340 *(8K–32K native)* | **2,065 / 2,201 tokens/s** (2,427 / 2,369 direct) | **+63% HTTP at 4K** / **~1.8× at 16K** (3/3 needle) |
+| **4K / 16K Repeat Prompt Latency** | Not measured on `oQ4e` *(native `oMLX` load timeout)* | **1.4 ms / 2.2 ms** exact (**213 / 238 ms** tail-edit) | **Up to 3,334× faster** than cold 16K |
 | **Peak Memory / Swap / GPU Errors** | 322.6 GB / 0 MB | **367.4 GB (64 slots) / 0 MB swap / 0 errors** | **16.3 GB smaller** cache pool than 32-slot build |
+
+> *Note on stock `oMLX` baseline:* The lossy 4.55-bit `Inkling-2-Small-oQ4e` checkpoint was removed after the initial baseline capture above. When re-tested on the untouched 366 GB native checkpoint under stock macOS memory settings (`iogpu.wired_limit_mb=0`), stock `oMLX 0.8.3` timed out during Metal weight evaluation (`kIOGPUCommandBufferCallbackErrorTimeout`); previously measured with raised wired limits at `51–54 tokens/s` solo decode and `1,121–1,340 tokens/s` solo 8K–32K prefill (`372 GB` RAM). `inkling2-small-metal` loads the full native checkpoint in **34.3 s** on stock macOS settings with zero GPU errors.
 
 ## What This Engine Accomplishes
 
@@ -29,6 +31,14 @@ All numbers below were measured live over HTTP on a single Apple M5 Ultra Mac St
 - **64 Simultaneous Users with Smaller Memory Footprint:** Combines an elastic 64-slot global attention pool with a shared-scratch sliding-window attention pool, cutting conversation cache memory by **16.3 GB** compared to an earlier 32-slot design while doubling user capacity to **910.8 tokens/s** combined throughput.
 - **Sub-3 ms Exact Repeated Prompts:** Restores exact post-prefill state in a fraction of a millisecond with zero extra GPU memory, dropping 4K and 16K repeat prompt latency to **1.4 ms** and **2.2 ms**.
 - **Complete API & Zero-Xcode Compatibility:** Provides OpenAI (`/v1/chat/completions`, `/v1/completions`, `tool_calls`) and Anthropic (`/v1/messages`) streaming and non-streaming APIs, and automatically compiles Apple Metal 4.1 shaders at startup if full Xcode is absent.
+
+## Quality & Accuracy (`gBench`)
+
+Evaluated live against the native HTTP server with Google DeepMind's [`gBench`](https://github.com/google-deepmind/gbench) suite (`--eval-limit 10`, text-only model):
+
+- **Golden Set:** **PASS 14/14** — verified streaming & non-streaming OpenAI `tool_calls`, `role: "tool"` / chat-template handling, math, code, safety, and structured output.
+- **Tier 2 Overall (8/8 Text Suites):** **`67.1%` raw** → **`68.4%` nuanced** (spirit-of-the-test formatting audit; `+11.3` pts raw over Dec 17 baseline).
+- **Standout Suites:** `MMLU-Redux` **100.0%**, `GSM8K` **90.0%**, `AMC/AIME` **80.0%**, `MedXpertQA` **70.0%**, `Multilingual MMLU` **70.0%**.
 
 ## How We Achieved These Improvements
 
