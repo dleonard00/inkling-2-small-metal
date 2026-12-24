@@ -1,4 +1,4 @@
-# inkling2-small-metal
+# inkling-2-small-metal
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
@@ -8,9 +8,9 @@ A bare-metal C++20 and Apple Metal 4.1 inference engine and local HTTP server fo
 
 ![Inkling-2-Small Performance Comparison](docs/performance.svg)
 
-All numbers below were measured live over HTTP on a single Apple M5 Ultra Mac Studio (512 GB unified memory), comparing the stock open-source `oMLX` server (running lossy 4.55-bit requantized [`Inkling-2-Small-oQ4e`](https://huggingface.co/mlx-community/Inkling-2-Small-oQ4e)) against `inkling2-small-metal` running the full untouched native checkpoint:
+All numbers below were measured live over HTTP on a single Apple M5 Ultra Mac Studio (512 GB unified memory), comparing the stock open-source `oMLX` server (running lossy 4.55-bit requantized [`Inkling-2-Small-oQ4e`](https://huggingface.co/mlx-community/Inkling-2-Small-oQ4e)) against `inkling-2-small-metal` running the full untouched native checkpoint:
 
-| Benchmark | Stock `oMLX` (Lossy 4-Bit) | `inkling2-small-metal` (100% Native) | Improvement |
+| Benchmark | Stock `oMLX` (Lossy 4-Bit) | `inkling-2-small-metal` (100% Native) | Improvement |
 | :--- | ---: | ---: | :--- |
 | **Weight & Output Precision** | Lossy 4.55-bit (98.8% top-1 match) | **100% Untouched Native Precision** | **Zero quality loss** (100% bit-exact) |
 | **Cold Start Time** | 113.7 s | **34.3 s** | **3.31× faster startup** |
@@ -23,7 +23,7 @@ All numbers below were measured live over HTTP on a single Apple M5 Ultra Mac St
 | **4K / 16K Repeat Prompt Latency** | Not measured on `oQ4e` *(native `oMLX` load timeout)* | **1.4 ms / 2.2 ms** exact (**213 / 238 ms** tail-edit) | **Up to 3,334× faster** than cold 16K |
 | **Peak Memory / Swap / GPU Errors** | 322.6 GB / 0 MB | **367.4 GB (64 slots) / 0 MB swap / 0 errors** | **16.3 GB smaller** cache pool than 32-slot build |
 
-> *Note on stock `oMLX` baseline:* The lossy 4.55-bit `Inkling-2-Small-oQ4e` checkpoint was removed after the initial baseline capture above. When re-tested on the untouched 366 GB native checkpoint under stock macOS memory settings (`iogpu.wired_limit_mb=0`), stock `oMLX 0.8.3` timed out during Metal weight evaluation (`kIOGPUCommandBufferCallbackErrorTimeout`); previously measured with raised wired limits at `51–54 tokens/s` solo decode and `1,121–1,340 tokens/s` solo 8K–32K prefill (`372 GB` RAM). `inkling2-small-metal` loads the full native checkpoint in **34.3 s** on stock macOS settings with zero GPU errors.
+> *Note on stock `oMLX` baseline:* The lossy 4.55-bit `Inkling-2-Small-oQ4e` checkpoint was removed after the initial baseline capture above. When re-tested on the untouched 366 GB native checkpoint under stock macOS memory settings (`iogpu.wired_limit_mb=0`), stock `oMLX 0.8.3` timed out during Metal weight evaluation (`kIOGPUCommandBufferCallbackErrorTimeout`); previously measured with raised wired limits at `51–54 tokens/s` solo decode and `1,121–1,340 tokens/s` solo 8K–32K prefill (`372 GB` RAM). `inkling-2-small-metal` loads the full native checkpoint in **34.3 s** on stock macOS settings with zero GPU errors.
 
 ## What This Engine Accomplishes
 
@@ -68,7 +68,7 @@ The native checkpoint includes the bundled `DSpark` speculative drafter:
 
 ```bash
 hf download thinking-machines/Inkling-2-Small \
-  --local-dir "$HOME/apps/ai/models/thinking-machines/Inkling-2-Small"
+  --local-dir "$HOME/models/thinking-machines/Inkling-2-Small"
 ```
 
 ### Build & Run
@@ -81,7 +81,7 @@ make -j4
 uv sync
 
 # 3. Start the server on port 8116
-MODEL_DIR="$HOME/apps/ai/models/thinking-machines/Inkling-2-Small" ./start.sh start
+MODEL_DIR="$HOME/models/thinking-machines/Inkling-2-Small" ./start.sh start
 
 # Check status, restart, or stop cleanly
 ./start.sh status

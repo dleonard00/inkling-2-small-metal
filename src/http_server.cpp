@@ -1155,7 +1155,7 @@ static std::string make_health_json(ServerCtx* sc) {
     double pct    = prop ? (100.0 * (double)acc / (double)prop) : 0.0;
     char buf[768];
     snprintf(buf, sizeof(buf),
-        "{\"status\":\"ok\",\"model\":\"%s\",\"engine\":\"inkling2-small-metal\",\"dspark\":%s,\"max_slots\":%u,"
+        "{\"status\":\"ok\",\"model\":\"%s\",\"engine\":\"inkling-2-small-metal\",\"dspark\":%s,\"max_slots\":%u,"
         "\"stats\":{\"total_ms\":%.2f,\"bank0_ms\":%.2f,\"bank1_ms\":%.2f,"
         "\"dspark_prop_ms\":%.2f,\"draft_accepted\":%llu,\"draft_proposed\":%llu,\"accept_pct\":%.2f,"
         "\"ngram_hits\":%llu,\"ngram_accepted\":%llu}}",
@@ -1169,7 +1169,7 @@ static std::string make_models_json(ServerCtx* sc) {
     long long now = (long long)time(nullptr);
     char buf[512];
     snprintf(buf, sizeof(buf),
-        "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"inkling2-small-metal\"}]}",
+        "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"inkling-2-small-metal\"}]}",
         json_escape(sc->model_id).c_str(), now);
     return std::string(buf);
 }
@@ -1721,7 +1721,7 @@ int main(int argc, char** argv) {
     const char* env_model = getenv("MODEL_DIR");
     if (!env_model || !env_model[0]) env_model = getenv("INK2_MODEL_DIR");
     std::string model_dir = env_model ? std::string(env_model)
-        : (std::string(getenv("HOME") ? getenv("HOME") : ".") + "/apps/ai/models/thinking-machines/Inkling-2-Small");
+        : (std::string(getenv("HOME") ? getenv("HOME") : ".") + "/models/thinking-machines/Inkling-2-Small");
     const char* env_mid = getenv("MODEL_ID");
     if (!env_mid || !env_mid[0]) env_mid = getenv("INK2_MODEL_ID");
     std::string model_id = env_mid ? std::string(env_mid) : "Inkling-2-Small";

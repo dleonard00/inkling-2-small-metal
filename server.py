@@ -399,7 +399,7 @@ def create_app(model_dir: str, metallib_path: str, dylib_path: str, model_id: st
     async def models():
         return {
             "object": "list",
-            "data": [{"id": model_id, "object": "model", "owned_by": "inkling2-small-metal"}],
+            "data": [{"id": model_id, "object": "model", "owned_by": "inkling-2-small-metal"}],
         }
 
     @app.post("/v1/chat/completions")
@@ -602,8 +602,8 @@ def create_app(model_dir: str, metallib_path: str, dylib_path: str, model_id: st
 
 
 def main():
-    p = argparse.ArgumentParser(description="inkling2-small-metal bare-metal Metal 4.1 server")
-    default_model = os.environ.get("MODEL_DIR") or os.environ.get("INK2_MODEL_DIR") or os.path.expanduser("~/models/thinkingmachines/Inkling-2-Small")
+    p = argparse.ArgumentParser(description="inkling-2-small-metal bare-metal Metal 4.1 server")
+    default_model = os.environ.get("MODEL_DIR") or os.environ.get("INK2_MODEL_DIR") or os.path.expanduser("~/models/thinking-machines/Inkling-2-Small")
     p.add_argument("--host", default=os.environ.get("HOST", os.environ.get("INK2_HOST", "0.0.0.0")))
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT", os.environ.get("INK2_PORT", "8116"))))
     p.add_argument("--model", "--model-dir", dest="model_dir", default=default_model, help="Path to Inkling-2-Small model directory")
