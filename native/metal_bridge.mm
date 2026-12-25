@@ -93,7 +93,8 @@ static void* residency_keepalive_main(void* arg) {
         if (now < last || (now - last) < 700000000ULL) continue; // active within 700 ms
         if (pthread_mutex_trylock(&ctx->queue_lock) != 0) continue; // inference holds queue
         uint64_t ticket = 0;
-        if (!ctx->ka_stop.load(std::memory_order_acquire) && ctx->queue && ctx->residency &&
+        if (!ctx->ka_stop.load(std::memory_order_acquire) && !ctx->residency_dirty &&
+            ctx->queue && ctx->residency &&
             ctx->ka_alloc && ctx->ka_cb && ctx->ka_pso && ctx->ka_at) {
             @autoreleasepool {
                 [ctx->ka_alloc reset];
@@ -282,6 +283,21 @@ MMContext* mm_init(const char* metallib_path) {
         }
         mm_residency_commit(ctx);
         return ctx;
+    }
+}
+
+void mm_gpu_drain(MMContext* ctx) {
+    if (!ctx) return;
+    @autoreleasepool {
+        pthread_mutex_lock(&ctx->queue_lock);
+        if (ctx->ka_event && ctx->ka_counter > 0 && ctx->ka_event.signaledValue < ctx->ka_counter) {
+            [ctx->ka_event waitUntilSignaledValue:ctx->ka_counter timeoutMS:5000];
+        }
+        if (ctx->event && ctx->event_counter > 0 && ctx->event.signaledValue < ctx->event_counter) {
+            [ctx->event waitUntilSignaledValue:ctx->event_counter timeoutMS:60000];
+        }
+        ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
+        pthread_mutex_unlock(&ctx->queue_lock);
     }
 }
 

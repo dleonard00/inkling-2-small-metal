@@ -8,12 +8,9 @@ if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
 
 HOST="${HOST:-${INK2_HOST:-0.0.0.0}}"
 PORT="${PORT:-${INK2_PORT:-8116}}"
-if [[ -n "${MODEL_DIR:-${INK2_MODEL_DIR:-}}" ]]; then
-  MODEL_DIR="${MODEL_DIR:-$INK2_MODEL_DIR}"
-else
-  MODEL_DIR="$HOME/models/thinking-machines/Inkling-2-Small"
-fi
+MODEL_DIR="${MODEL_DIR:-${INK2_MODEL_DIR:-$HOME/models/thinking-machines/Inkling-2-Small}}"
 MODEL_ID="${MODEL_ID:-${INK2_MODEL_ID:-Inkling-2-Small}}"
+MAX_CTX="${MAX_CTX:-${INK2_MAX_CTX:-1048576}}"
 DRAFT_K="${DRAFT_K:-${INK2_DRAFT_K:-7}}"
 NO_DSPARK="${INK2_NO_DSPARK:-0}"
 BF16_HEAD="${INK2_BF16_HEAD:-0}"
@@ -35,6 +32,7 @@ Options:
   --model-id ID       Model ID advertised by /v1/models (default: $MODEL_ID)
   --host ADDR         Bind address (default: $HOST)
   --port PORT         HTTP listen port (default: $PORT)
+  --max-ctx N         Maximum served context length (default: $MAX_CTX, up to 1048576)
   --draft-k N         DSpark max draft depth K (default: $DRAFT_K)
   --no-dspark         Disable DSpark speculative decoding (pure AR)
   --bf16-head         Use BF16 draft head instead of Q4_0 draft head
@@ -45,6 +43,7 @@ Environment variables:
   HOST / INK2_HOST             Bind address (default: 0.0.0.0)
   PORT / INK2_PORT             HTTP listen port (default: 8116)
   MODEL_ID / INK2_MODEL_ID     Advertised model ID (default: Inkling-2-Small)
+  MAX_CTX / INK2_MAX_CTX       Maximum served context length (default: 1048576)
   DRAFT_K / INK2_DRAFT_K       DSpark draft depth K (default: 7)
   INK2_NO_DSPARK               Set 1 to disable DSpark
   INK2_BF16_HEAD               Set 1 to use BF16 draft head
@@ -66,6 +65,7 @@ while [[ $# -gt 0 ]]; do
     --model-id) MODEL_ID="$2"; shift 2 ;;
     --host) HOST="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
+    --max-ctx) MAX_CTX="$2"; shift 2 ;;
     --draft-k) DRAFT_K="$2"; shift 2 ;;
     --no-dspark) NO_DSPARK=1; shift ;;
     --bf16-head) BF16_HEAD=1; shift ;;
@@ -121,6 +121,7 @@ cmd_start() {
         --host "$HOST" --port "$PORT" \
         --model-dir "$MODEL_DIR" \
         --model-id "$MODEL_ID" \
+        --max-ctx "$MAX_CTX" \
         --draft-k "$DRAFT_K" \
         --repo-dir "$DIR" \
         --python "$PYTHON_BIN" \
@@ -131,6 +132,7 @@ cmd_start() {
         --host "$HOST" --port "$PORT" \
         --model-dir "$MODEL_DIR" \
         --model-id "$MODEL_ID" \
+        --max-ctx "$MAX_CTX" \
         --draft-k "$DRAFT_K" \
         --repo-dir "$DIR" \
         --python "$PYTHON_BIN" \

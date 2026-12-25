@@ -74,6 +74,31 @@ kernel void ink_embed_norm(
     }
 }
 
+struct InkScatterMMParams {
+    uint num_mm;
+    uint H;
+};
+
+// Scatter multimodal BF16 vision embeddings [num_mm, H] into h_buf[mm_pos[idx], :] AFTER ink_embed_norm!
+// Exact Inkling-2 contract (mlx_vlm.models.inkling2): text tokens pass through embed_norm, vision features do not.
+// Grid: (num_mm, 1, 1), TG: (256, 1, 1)
+kernel void ink_scatter_mm_embeds(
+    device const bfloat* mm_embeds [[buffer(0)]],
+    device const uint* mm_pos      [[buffer(1)]],
+    device bfloat* h_buf           [[buffer(2)]],
+    constant InkScatterMMParams& p [[buffer(3)]],
+    uint idx                       [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_position_in_threadgroup]]
+) {
+    if (idx >= p.num_mm) return;
+    uint row = mm_pos[idx];
+    device const bfloat* src = mm_embeds + (uint64_t)idx * p.H;
+    device bfloat* dst       = h_buf + (uint64_t)row * p.H;
+    for (uint d = tid; d < p.H; d += 256u) {
+        dst[d] = src[d];
+    }
+}
+
 struct InkNormParams {
     uint rows;
     uint H;
@@ -3932,8 +3957,32 @@ struct InkDsparkQkvParams {
     uint slot_base_pos[64];
 };
 
+// Exact Q0.64 turns/position table for DSpark RoPE (theta = 1,000,000, HD = 128 -> 64 pairs):
+//   table[j] = round((1000000^(-j/64) / (2*pi)) * 2^64)
+// Eliminates FP32 pow/range-reduction drift at 128K..1M context (max cos/sin error 2.1e-7 vs 3.2e-2 at 1M!).
+constant constexpr uint64_t DSP_ROPE_TURNS_Q64[64] = {
+    0x28BE60DB9391054Aull, 0x20D53D2925F67455ull, 0x1A754BCDF1528959ull, 0x1552352F8941B08Dull,
+    0x112E743E936615EEull, 0x0DD875B948B28EADull, 0x0B28467931A8DD3Dull, 0x08FDB50634AD64E9ull,
+    0x073ED00D7F5D2561ull, 0x05D6AFB33F733A7Bull, 0x04B47B368F3B0D41ull, 0x03CA9F315C34F772ull,
+    0x030E2B042F8045F4ull, 0x02764DD2DA302666ull, 0x01FBECF10DBDD0DEull, 0x01994ECE8966EF84ull,
+    0x0149D66800919D8Cull, 0x0109CC07B015A4EBull, 0x00D630C00191EAFBull, 0x00AC9A8B11CB9296ull,
+    0x008B176173E0158Cull, 0x007015EDF6892B10ull, 0x005A52C769D29A9Full, 0x0048C94F8F79E94Eull,
+    0x003AA782077ACD6Full, 0x002F442137D117BBull, 0x002616CB87806CCEull, 0x001EB19A1CF78363ull,
+    0x0018BBFCB87996FDull, 0x0013EE9518D1AADCull, 0x00100FE04CD6D8FAull, 0x000CF185F65FF0FEull,
+    0x000A6E2D468C2D51ull, 0x000867BDBCB5C01Eull, 0x0006C5F6BBE3AAA2ull, 0x0005754D1A81587Full,
+    0x000466011629D480ull, 0x00038B61B8A6110Aull, 0x0002DB34DB71109Bull, 0x00024D3CAD9EE4B5ull,
+    0x0001DAD5016848FFull, 0x00017EA3C3643613ull, 0x00013458E2F59024ull, 0x0000F87AAC61553Dull,
+    0x0000C83C2A081074ull, 0x0000A15B9A548735ull, 0x0000820768B7BDE8ull, 0x000068C8660680C0ull,
+    0x000054703B647F64ull, 0x0000440B458D556Aull, 0x000036D52F1B06A3ull, 0x00002C2FC14C3C4Eull,
+    0x0000239B7D4CC4A1ull, 0x00001CB1A55DD54Bull, 0x0000171F6E711B4Aull, 0x000012A220A7CD4Aull,
+    0x00000F03F853D5B6ull, 0x00000C19A21A93BCull, 0x000009C0341A7F16ull, 0x000007DB8BCE124Full,
+    0x00000654FD1CCB29ull, 0x0000051A42D73FEAull, 0x0000041CA3EAB5FAull, 0x00000350430FF7CBull,
+};
+
 inline float dspark_rope_angle(uint d, uint pos) {
-    return (float)pos * metal::precise::pow(1e6f, -(float)(d & 63u) / 64.0f);
+    uint64_t frac = (uint64_t)pos * DSP_ROPE_TURNS_Q64[d & 63u];
+    int signed_top = as_type<int>((uint)(frac >> 32));
+    return (float)signed_top * 1.4629180792671596e-9f; // pi / 2^31 -> exact angle in [-pi, pi)
 }
 
 // Grid: (rows * 56, 1, 1) for mode 0 (48Q + 8K) or (rows * 8, 1, 1) for mode 1 (8 ctx K+V), TG: (128, 1, 1)

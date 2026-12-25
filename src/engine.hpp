@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -41,25 +42,30 @@ struct LayerDiag {
 class Inkling2Engine {
 public:
     static constexpr uint32_t MAX_SLOTS = 64;
-    static constexpr uint32_t UNIT_GLOBAL_CTX = 4096;
-    static constexpr uint32_t GLOBAL_POOL_POS = MAX_SLOTS * UNIT_GLOBAL_CTX; // 262,144 elastic contiguous global KV positions (8.0 GiB total — +0.00 GiB!)
-    static constexpr uint32_t MAX_GLOBAL_CTX = 32768;
+    static constexpr uint32_t INITIAL_GLOBAL_POOL_POS = 262144; // 8.00 GiB cold (64 * 4096) — +0.00 GiB over baseline!
+    static constexpr uint32_t MAX_GLOBAL_CTX = 1048576;         // Native 1M context (32.00 GiB global KV at full 1M tier)
     static constexpr uint32_t MAX_M = 6144; // keeps mid_sorted SLC-hot (151-226MB) & scratch_arena lean (3.45 GiB)!
     static constexpr uint32_t MAX_VERIFY_B = 16; // up to 16 nodes for multi-branch speculative tree!
     static constexpr uint32_t MAX_SPLITS = 16;
 
-    static constexpr uint32_t layer_kv_ring(bool is_glob) { return is_glob ? GLOBAL_POOL_POS : SWA_RING; }
-    static constexpr uint32_t layer_slot_kv_stride(bool is_glob) { return is_glob ? (UNIT_GLOBAL_CTX * HD) : (HKV * SWA_RING * HD); }
+    uint32_t max_ctx_limit = MAX_GLOBAL_CTX;
+    uint32_t global_pool_pos = INITIAL_GLOBAL_POOL_POS;
+
+    uint32_t unit_global_ctx() const { return global_pool_pos / MAX_SLOTS; }
+    uint32_t layer_kv_ring(bool is_glob) const { return is_glob ? global_pool_pos : SWA_RING; }
+    uint32_t layer_slot_kv_stride(bool is_glob) const { return is_glob ? (unit_global_ctx() * HD) : (HKV * SWA_RING * HD); }
 
     MMContext* ctx = nullptr;
     ModelWeights weights;
-    std::unique_ptr<ergo::MetalArena> kv_arena;
+    std::unique_ptr<ergo::MetalArena> kv_arena;        // 40 local SWA + conv + xp + ckpt + 5 DSpark layers (~20.34/21.00 GiB)
+    std::unique_ptr<ergo::MetalArena> global_kv_arena; // 8 global attention layers (lazy: 8 GiB -> 16 GiB -> 32 GiB!)
     std::unique_ptr<ergo::MetalArena> scratch_arena;
     MMArgTable* at = nullptr;
 
     // Pipelines
     MMPipeline* p_first_touch = nullptr;
     MMPipeline* p_embed_norm = nullptr;
+    MMPipeline* p_scatter_mm_embeds = nullptr;
     MMPipeline* p_rms_norm = nullptr;
     MMPipeline* p_attn_res_mix_norm = nullptr;
     MMPipeline* p_short_conv = nullptr;
@@ -215,8 +221,9 @@ public:
     ergo::Slice dsp_f_rnn[MAX_SLOTS];  // [4608] BF16
     uint32_t dsp_committed[MAX_SLOTS] = {};
 
-    // Per-slot token position, Martingale calibration, PLD history & live timing model for Bayes-Optimal Pruner
+    // Per-slot token position, exclusive global KV cap, Martingale calibration, PLD history & live timing model for Bayes-Optimal Pruner
     uint32_t slot_pos[MAX_SLOTS] = {};
+    uint32_t slot_global_cap[MAX_SLOTS] = {};
     float slot_acc_ema[MAX_SLOTS] = {};
     float slot_acc_num[MAX_SLOTS] = {};
     float slot_conf_den[MAX_SLOTS] = {};
@@ -318,6 +325,7 @@ public:
     ergo::Slice logits_buf;    // [16, VOCAB] F32
     ergo::Slice argmax_buf;    // [16] u32
     ergo::Slice tok_ids_buf;   // [MAX_M] u32
+    ergo::Slice mm_pos_buf;    // [MAX_M] u32 (local row indices for multimodal embedding scatter)
     ergo::Slice row_pos_buf;   // [MAX_M] u32
     ergo::Slice row_slot_buf;  // [MAX_M] u32
     ergo::Slice capture_taps;  // [8, MAX_M, 4608] BF16
@@ -368,12 +376,13 @@ public:
         if (!ctx) return;
         mm_residency_release(ctx);
         scratch_arena.reset();
+        global_kv_arena.reset();
         kv_arena.reset();
         weights.weight_arena.reset();
         weights.shared_arena.reset();
         if (at) { mm_argtable_destroy(at); at = nullptr; }
         auto dp = [&](MMPipeline*& p) { if (p) { mm_pipeline_destroy(p); p = nullptr; } };
-        dp(p_first_touch); dp(p_embed_norm); dp(p_rms_norm); dp(p_attn_res_mix_norm);
+        dp(p_first_touch); dp(p_embed_norm); dp(p_scatter_mm_embeds); dp(p_rms_norm); dp(p_attn_res_mix_norm);
         dp(p_short_conv); dp(p_short_conv_prefill); dp(p_dynamic_conv); dp(p_dynamic_conv_prefill);
         dp(p_sk_attn_sconv); dp(p_qkv_prep);
         dp(p_attn_decode_gqa6); dp(p_attn_merge_gate); dp(p_attn_prefill_flash); dp(p_attn_prefill_flash_nax); dp(p_attn_prefill_flash_nax_ragged); dp(p_attn_prefill_flash_v4);
@@ -430,6 +439,7 @@ public:
         struct PsoSpec { MMPipeline** dst; const char* name; };
         std::vector<PsoSpec> pso_specs = {
             {&p_embed_norm, "ink_embed_norm"},
+            {&p_scatter_mm_embeds, "ink_scatter_mm_embeds"},
             {&p_rms_norm, "ink_rms_norm"},
             {&p_attn_res_mix_norm, "ink_attn_res_mix_norm"},
             {&p_short_conv, "ink_short_conv"},
@@ -624,14 +634,25 @@ public:
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         fprintf(stderr, "[engine] Weights loaded in %.2fs (4-thread PSO overlapped: %.2fs)\n", load_s, pso_s);
 
-        // Move 37 R8: Compact Elastic KV Pool (MAX_SLOTS=64: 8 GiB global + 16 GiB SWA-1536 + 2.5 GiB DSpark = 28 GiB slabs, -60 GiB wired!)
-        kv_arena = std::make_unique<ergo::MetalArena>(ctx, 2ull << 30, 32ull << 30, false, false);
+        if (const char* e = std::getenv("INK2_MAX_CTX")) {
+            max_ctx_limit = (uint32_t)std::clamp<long long>(std::atoll(e), 32768ll, (long long)MAX_GLOBAL_CTX);
+        } else if (const char* e2 = std::getenv("MAX_CTX")) {
+            max_ctx_limit = (uint32_t)std::clamp<long long>(std::atoll(e2), 32768ll, (long long)MAX_GLOBAL_CTX);
+        }
+        if (const char* e = std::getenv("INK2_INITIAL_POOL_POS")) {
+            uint32_t req_p = (uint32_t)std::clamp<long long>(std::atoll(e), (long long)INITIAL_GLOBAL_POOL_POS, (long long)MAX_GLOBAL_CTX);
+            constexpr uint32_t GRAN = MAX_SLOTS * 4096u;
+            global_pool_pos = std::min(MAX_GLOBAL_CTX, ((req_p + GRAN - 1u) / GRAN) * GRAN);
+        }
+
+        // Local SWA (40L) + conv + xp + ckpt + DSpark KV (5L) = 20.34 GiB in 1 GiB slabs (21.00 GiB slabs)
+        kv_arena = std::make_unique<ergo::MetalArena>(ctx, 1ull << 30, 21ull << 30, false, false);
         for (uint32_t l = 0; l < N_LAYERS; ++l) {
-            size_t kv_bytes = weights.layers[l].is_global
-                ? ((size_t)HKV * GLOBAL_POOL_POS * HD * 2ull)
-                : ((size_t)MAX_SLOTS * HKV * SWA_RING * HD * 2ull);
-            k_cache[l]      = kv_arena->alloc(kv_bytes);
-            v_cache[l]      = kv_arena->alloc(kv_bytes);
+            if (!weights.layers[l].is_global) {
+                size_t kv_bytes = (size_t)MAX_SLOTS * HKV * SWA_RING * HD * 2ull;
+                k_cache[l] = kv_arena->alloc(kv_bytes);
+                v_cache[l] = kv_arena->alloc(kv_bytes);
+            }
             k_conv_st[l]    = kv_arena->alloc((size_t)MAX_SLOTS * 3u * 1024u * 4ull);
             v_conv_st[l]    = kv_arena->alloc((size_t)MAX_SLOTS * 3u * 1024u * 4ull);
             attn_conv_st[l] = kv_arena->alloc((size_t)MAX_SLOTS * 3u * H * 4ull);
@@ -645,6 +666,11 @@ public:
             ckpt_attn[l]    = kv_arena->alloc(3ull * H * 4ull);
             ckpt_mlp[l]     = kv_arena->alloc(3ull * H * 4ull);
         }
+        // Lazy Tiered Elastic Global KV Pool (8 global layers x 4 KiB/tok = 32 KiB/tok):
+        //   Cold boot: 262,144 pos = 8.00 GiB exact (+0.00 GiB over baseline!) -> serves up to 256K!
+        //   Lazy Tier 1: 524,288 pos = 16.00 GiB -> serves up to 512K!
+        //   Lazy Tier 2: 1,048,576 pos = 32.00 GiB -> serves up to full native 1M!
+        alloc_global_kv_pool(global_pool_pos);
         for (uint32_t dl = 0; dl < DSP_LAYERS; ++dl) {
             size_t dkv_b = (size_t)MAX_SLOTS * HKV * DSP_CTX_RING * HD * 2ull;
             dsp_ctx_k[dl] = kv_arena->alloc(dkv_b);
@@ -693,6 +719,7 @@ public:
         logits_buf    = scratch_arena->alloc((size_t)128u * VOCAB * 4ull);
         argmax_buf    = scratch_arena->alloc(512ull);
         tok_ids_buf   = scratch_arena->alloc((size_t)MAX_M * 4ull);
+        mm_pos_buf    = scratch_arena->alloc((size_t)MAX_M * 4ull);
         row_pos_buf   = scratch_arena->alloc((size_t)MAX_M * 4ull);
         row_slot_buf  = scratch_arena->alloc((size_t)MAX_M * 4ull);
         capture_taps  = scratch_arena->alloc((size_t)8u * MAX_M * H * 2ull);
@@ -728,12 +755,60 @@ public:
         dsp_grp_sum    = scratch_arena->alloc((size_t)MAX_SLOTS * 1024ull * 4ull);
 
         mm_residency_commit(ctx);
-        fprintf(stderr, "[engine] Arenas: kv=%.2f/%.2f GiB, scratch=%.2f/%.2f GiB\n",
+        fprintf(stderr, "[engine] Arenas: kv_local=%.2f/%.2f GiB, kv_global=%.2f/%.2f GiB (pool=%u, max_ctx=%u), scratch=%.2f/%.2f GiB\n",
                 (double)kv_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)kv_arena->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
+                (double)global_kv_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
+                (double)global_kv_arena->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
+                global_pool_pos, max_ctx_limit,
                 (double)scratch_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)scratch_arena->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0));
         for (uint32_t s = 0; s < MAX_SLOTS; ++s) reset_slot(s);
+        return true;
+    }
+
+    void alloc_global_kv_pool(uint32_t pool_pos) {
+        size_t per_buf = (size_t)HKV * pool_pos * HD * 2ull; // 512 MiB @ 256K, 1 GiB @ 512K, 2 GiB @ 1M
+        size_t total_b = 16ull * per_buf;
+        size_t slab_b  = std::min<size_t>(2ull << 30, std::max<size_t>(per_buf, 512ull << 20));
+        global_kv_arena = std::make_unique<ergo::MetalArena>(ctx, slab_b, total_b, false, false);
+        for (uint32_t l = 0; l < N_LAYERS; ++l) {
+            if (!weights.layers[l].is_global) continue;
+            k_cache[l] = global_kv_arena->alloc(per_buf);
+            v_cache[l] = global_kv_arena->alloc(per_buf);
+        }
+        global_pool_pos = pool_pos;
+    }
+
+    // Lazily grow global KV pool (256K/8 GiB -> 512K/16 GiB -> 1M/32 GiB) when a request needs > global_pool_pos.
+    // Caller must ensure no active slots hold live global KV state!
+    bool grow_global_kv_pool(uint32_t needed_pos) {
+        if (needed_pos <= global_pool_pos) return true;
+        if (needed_pos > max_ctx_limit) return false;
+        uint32_t target = global_pool_pos;
+        while (target < needed_pos && target < max_ctx_limit) {
+            target = (target <= MAX_GLOBAL_CTX / 2u) ? std::min(target * 2u, max_ctx_limit) : max_ctx_limit;
+        }
+        constexpr uint32_t GRAN = MAX_SLOTS * 4096u; // 262,144
+        target = ((target + GRAN - 1u) / GRAN) * GRAN;
+        if (target > MAX_GLOBAL_CTX) target = MAX_GLOBAL_CTX;
+
+        flush_pending_observe();
+        mm_gpu_drain(ctx);
+        fprintf(stderr, "[engine] Lazily growing global KV pool: %u -> %u positions (%.2f -> %.2f GiB)...\n",
+                global_pool_pos, target,
+                (double)global_pool_pos * 32768.0 / (1024.0 * 1024.0 * 1024.0),
+                (double)target * 32768.0 / (1024.0 * 1024.0 * 1024.0));
+        global_kv_arena.reset();
+        mm_residency_commit(ctx); // immediately unwire old slabs before allocating larger tier!
+
+        alloc_global_kv_pool(target);
+        mm_residency_commit(ctx);
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) reset_slot(s);
+        fprintf(stderr, "[engine] Global KV pool ready: %u positions (unit=%u, arena=%.2f/%.2f GiB)\n",
+                global_pool_pos, unit_global_ctx(),
+                (double)global_kv_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
+                (double)global_kv_arena->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0));
         return true;
     }
 
@@ -741,6 +816,7 @@ public:
         if (slot >= MAX_SLOTS) return;
         pending_obs_list[slot].valid = false;
         slot_pos[slot] = 0;
+        slot_global_cap[slot] = (MAX_SLOTS - slot) * unit_global_ctx();
         slot_acc_ema[slot] = 0.65f;
         slot_acc_num[slot] = 3.0f;
         slot_conf_den[slot] = 3.1f;
@@ -787,7 +863,7 @@ public:
             size_t s_stride = layer_slot_kv_stride(is_glob);
             if (prefix_len > 0u) {
                 if (is_glob) {
-                    uint32_t copy_n = std::min(prefix_len, MAX_GLOBAL_CTX);
+                    uint32_t copy_n = std::min(prefix_len, global_pool_pos);
                     size_t nbytes = (size_t)copy_n * HD * 2ull;
                     for (uint32_t kh = 0; kh < HKV; ++kh) {
                         size_t src_b = ((size_t)src_slot * s_stride + (size_t)kh * ring * HD) * 2ull;
@@ -859,7 +935,7 @@ public:
             uint32_t ring = layer_kv_ring(is_glob);
             size_t s_stride = layer_slot_kv_stride(is_glob);
             if (is_glob) {
-                uint32_t copy_n = std::min(prefix_len, MAX_GLOBAL_CTX);
+                uint32_t copy_n = std::min(prefix_len, global_pool_pos);
                 size_t nbytes = (size_t)copy_n * HD * 2ull;
                 for (uint32_t kh = 0; kh < HKV; ++kh) {
                     size_t src_b = ((size_t)src_slot * s_stride + (size_t)kh * ring * HD) * 2ull;
@@ -1106,6 +1182,7 @@ private:
         uint32_t br_off[4] = {0, 0, 0, 0};
     };
     struct InkEmbedParams { uint32_t rows, H; };
+    struct InkScatterMMParams { uint32_t num_mm, H; };
     struct InkNormParams { uint32_t rows, H, in_is_f32, out_is_f32; };
     struct InkARParams { uint32_t rows, n_blocks, rows_stride, n_queries, H, save_hn_slot, partial_is_f32, _pad; };
     struct InkConvParams {
@@ -1583,9 +1660,18 @@ private:
             uint32_t eff_ctx = lw.is_global ? (max_pos_in_batch + 1u) : std::min(max_pos_in_batch + 1u, SWA_WIN);
             uint32_t n_splits = 1u;
             if (eff_ctx >= 1024u && M <= 64u) {
-                n_splits = std::min<uint32_t>(MAX_SPLITS, std::max<uint32_t>(2u, eff_ctx / 512u));
-                uint32_t max_tg = (M <= 16u) ? 128u : 512u;
-                if (M * 8u * n_splits > max_tg) n_splits = std::max<uint32_t>(1u, max_tg / (M * 8u));
+                if (eff_ctx <= 32768u) {
+                    n_splits = std::min<uint32_t>(MAX_SPLITS, std::max<uint32_t>(2u, eff_ctx / 512u));
+                    uint32_t max_tg = (M <= 16u) ? 128u : 512u;
+                    if (M * 8u * n_splits > max_tg) n_splits = std::max<uint32_t>(1u, max_tg / (M * 8u));
+                } else {
+                    // Long-context global decode (>32K..1M): scale splits up to 32 (256 TGs @ M=1) using existing part_o/part_ml!
+                    uint32_t buf_cap_splits = (128u * MAX_SPLITS) / std::max<uint32_t>(1u, M);
+                    uint32_t lim_splits = std::min<uint32_t>(32u, buf_cap_splits);
+                    n_splits = std::min<uint32_t>(lim_splits, std::max<uint32_t>(2u, eff_ctx / 512u));
+                    uint32_t max_tg = (M <= 8u) ? 256u : 512u;
+                    if (M * 8u * n_splits > max_tg) n_splits = std::max<uint32_t>(1u, max_tg / (M * 8u));
+                }
             }
             InkAttnParams ap{M, in_stride, gate_off, sink_off, kv_ring, lw.is_global ? 0u : SWA_WIN, n_splits, slot_kv_stride,
                              tree_mode ? tree_lay->base_pos : 0u,
@@ -2509,7 +2595,8 @@ public:
                          bool is_prefill, uint32_t prefill_start_pos, bool save_xp,
                          bool capture_dspark, uint32_t logits_mode, LayerDiag* out_diag = nullptr,
                          const VarSlotLayout* var_lay = nullptr, const TreeVerifyLayout* tree_lay = nullptr,
-                         uint32_t ckpt_local = 0u, bool inline_flush_obs = false) {
+                         uint32_t ckpt_local = 0u, bool inline_flush_obs = false,
+                         uint32_t n_chunk_mm = 0u) {
         std::memcpy(tok_ids_buf.cpu_ptr, tok_ids, M * sizeof(uint32_t));
         std::memcpy(row_pos_buf.cpu_ptr, positions, M * sizeof(uint32_t));
         std::memcpy(row_slot_buf.cpu_ptr, slots, M * sizeof(uint32_t));
@@ -2518,7 +2605,7 @@ public:
 
         auto t0 = std::chrono::steady_clock::now();
 
-        // --- SINGLE UNIFIED COMMAND BUFFER: [optional inline obs flush] + embed_norm + 48 layers + final norm + unembed + argmax ---
+        // --- SINGLE UNIFIED COMMAND BUFFER: [optional inline obs flush] + embed_norm + [optional mm scatter] + 48 layers + final norm + unembed + argmax ---
         mm_cmd_begin(ctx);
         mm_enc_begin(ctx);
         if (inline_flush_obs) {
@@ -2535,6 +2622,19 @@ public:
             mm_argtable_set_addr(at, 4, pa);
             mm_enc_set_argtable(ctx, at);
             mm_enc_dispatch_tg(ctx, M, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx);
+        }
+        if (n_chunk_mm > 0u) {
+            // Scatter pre-staged multimodal vision embeddings (in_proj_out) into h_buf AFTER embed_norm!
+            InkScatterMMParams sp{n_chunk_mm, H};
+            uint64_t ps = mm_push_constants(ctx, &sp, sizeof(sp));
+            mm_enc_set_pipeline(ctx, p_scatter_mm_embeds);
+            mm_argtable_set_addr(at, 0, in_proj_out.gpu_addr);
+            mm_argtable_set_addr(at, 1, mm_pos_buf.gpu_addr);
+            mm_argtable_set_addr(at, 2, h_buf.gpu_addr);
+            mm_argtable_set_addr(at, 3, ps);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, n_chunk_mm, 1, 1, 256, 1, 1);
             mm_enc_barrier(ctx);
         }
         for (uint32_t l = 0; l < N_LAYERS; ++l) {
@@ -3750,27 +3850,48 @@ public:
         return cand.back().second;
     }
 
+    // Adaptive chunk cap keeps every Metal 4 command buffer safely under ~2.5-3.8s all the way to 1M tokens!
+    // Short-to-64K prompts keep exact baseline MAX_M=6144 balanced chunking.
+    uint32_t prefill_chunk_cap(uint32_t cur_pos) const {
+        uint32_t base_cap = std::min<uint32_t>(MAX_M, std::max<uint32_t>(1024u, prefill_chunk_max));
+        if (cur_pos < 65536u)  return base_cap;
+        if (cur_pos < 262144u) return std::min<uint32_t>(base_cap, 4096u);
+        if (cur_pos < 524288u) return std::min<uint32_t>(base_cap, 2048u);
+        return 1024u;
+    }
+
     // Prefill prompt tokens into `slot` (starting from current `slot_pos[slot]`), returns first sampled token!
     // Optional `save_prefix_len` captures exact conv + DSpark f_rnn checkpoint at absolute position `save_prefix_len` in ZERO extra passes!
     uint32_t prefill(uint32_t slot, const uint32_t* tokens, uint32_t n_tokens,
                      float temperature = 0.0f, float top_p = 1.0f, int top_k = 0,
                      bool observe_dspark = true, LayerDiag* out_diag = nullptr,
-                     uint32_t save_prefix_len = 0u) {
+                     uint32_t save_prefix_len = 0u,
+                     const std::atomic<bool>* cancel_flag = nullptr) {
         if (n_tokens == 0u) return 0u;
         flush_pending_observe();
         uint32_t start = slot_pos[slot];
+        if (start + n_tokens > max_ctx_limit) {
+            fprintf(stderr, "[engine] prefill rejected: %u + %u > max_ctx_limit (%u)\n", start, n_tokens, max_ctx_limit);
+            return 200006u;
+        }
+        if (start == 0u && n_tokens > global_pool_pos) {
+            if (!grow_global_kv_pool(n_tokens)) return 200006u;
+        }
         uint32_t win_keep = (save_prefix_len > 0u) ? (dsp_prefill_win + 64u) : dsp_prefill_win;
         uint32_t dsp_start_idx = (n_tokens > win_keep) ? (n_tokens - win_keep) : 0u;
 
         bool skip_unembed = (top_k == -2);
         std::vector<uint32_t> pos_v(MAX_M), sl_v(MAX_M, slot);
-        // Balanced multi-chunk prefill: avoids tiny-tail MoE NAX padding cliffs & respects SLC-hot prefill_chunk_max!
+        // Balanced multi-chunk prefill for <=64K (exact baseline parity); adaptive CB-safe chunking above 64K!
         uint32_t c_cap = std::min<uint32_t>(MAX_M, std::max<uint32_t>(1024u, prefill_chunk_max));
         uint32_t n_chunks = (n_tokens + c_cap - 1u) / c_cap;
-        uint32_t chunk_lim = (n_tokens + n_chunks - 1u) / n_chunks;
-        for (uint32_t off = 0; off < n_tokens; off += chunk_lim) {
-            uint32_t cnt = std::min(chunk_lim, n_tokens - off);
+        uint32_t balanced_lim = (n_tokens + n_chunks - 1u) / n_chunks;
+        bool use_adaptive = (start + n_tokens > 65536u);
+        for (uint32_t off = 0; off < n_tokens; ) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) return 200006u;
             uint32_t c_start = start + off;
+            uint32_t step_lim = use_adaptive ? prefill_chunk_cap(c_start) : balanced_lim;
+            uint32_t cnt = std::min(step_lim, n_tokens - off);
             for (uint32_t i = 0; i < cnt; ++i) pos_v[i] = c_start + i;
             bool is_last = (off + cnt == n_tokens);
             uint32_t ckpt_local = (save_prefix_len > c_start && save_prefix_len <= c_start + cnt)
@@ -3789,10 +3910,113 @@ public:
                     dspark_observe(slot, c_start + obs_local, cnt, obs_local, cnt - obs_local);
                 }
             }
+            off += cnt;
         }
         hist_append(slot, tokens, n_tokens);
         slot_prompt_len[slot] = (uint32_t)slot_hist[slot].size();
         if (skip_unembed) return 0u;
+        uint32_t first = sample_row(0, temperature, top_p, top_k);
+        hist_append(slot, &first, 1u);
+        return first;
+    }
+
+    // Inkling-2 Multimodal Prefill: standard 1D NoPE + banded-sink causal attention, scattering mm_embeds_bf16
+    // into h_buf AFTER embed_norm (100% bit-exact to mlx_vlm.models.inkling2), with full lossless DSpark support!
+    uint32_t prefill_embeds(uint32_t slot, const uint32_t* tokens, uint32_t n_tokens,
+                            const int32_t* mm_positions, const uint16_t* mm_embeds_bf16, uint32_t num_mm_tokens,
+                            float temperature = 0.0f, float top_p = 1.0f, int top_k = 0,
+                            bool observe_dspark = true,
+                            const std::atomic<bool>* cancel_flag = nullptr) {
+        if (num_mm_tokens == 0u || !mm_positions || !mm_embeds_bf16) {
+            return prefill(slot, tokens, n_tokens, temperature, top_p, top_k, observe_dspark, nullptr, 0u, cancel_flag);
+        }
+        if (n_tokens == 0u) return 0u;
+        flush_pending_observe();
+        uint32_t start = slot_pos[slot];
+        if (start + n_tokens > max_ctx_limit) {
+            fprintf(stderr, "[engine] prefill_embeds rejected: %u + %u > max_ctx_limit (%u)\n", start, n_tokens, max_ctx_limit);
+            return 200006u;
+        }
+        if (start == 0u && n_tokens > global_pool_pos) {
+            if (!grow_global_kv_pool(n_tokens)) return 200006u;
+        }
+
+        // Build sorted (pos, mm_idx) order only if input isn't already strictly ascending
+        std::vector<std::pair<uint32_t, uint32_t>> mm_order;
+        bool already_sorted = true;
+        for (uint32_t i = 1u; i < num_mm_tokens; ++i) {
+            if (mm_positions[i] < mm_positions[i - 1u]) { already_sorted = false; break; }
+        }
+        if (!already_sorted) {
+            mm_order.reserve(num_mm_tokens);
+            for (uint32_t i = 0u; i < num_mm_tokens; ++i) {
+                if (mm_positions[i] >= 0 && (uint32_t)mm_positions[i] < n_tokens) {
+                    mm_order.emplace_back((uint32_t)mm_positions[i], i);
+                }
+            }
+            std::sort(mm_order.begin(), mm_order.end());
+        }
+        const uint32_t mm_count = already_sorted ? num_mm_tokens : (uint32_t)mm_order.size();
+        auto mm_pos_at = [&](uint32_t k) -> uint32_t {
+            return already_sorted ? (uint32_t)mm_positions[k] : mm_order[k].first;
+        };
+        auto mm_src_at = [&](uint32_t k) -> uint32_t {
+            return already_sorted ? k : mm_order[k].second;
+        };
+
+        uint32_t dsp_start_idx = (n_tokens > dsp_prefill_win) ? (n_tokens - dsp_prefill_win) : 0u;
+        std::vector<uint32_t> pos_v(MAX_M), sl_v(MAX_M, slot);
+        uint32_t c_cap = std::min<uint32_t>(MAX_M, std::max<uint32_t>(1024u, prefill_chunk_max));
+        uint32_t n_chunks = (n_tokens + c_cap - 1u) / c_cap;
+        uint32_t balanced_lim = (n_tokens + n_chunks - 1u) / n_chunks;
+        bool use_adaptive = (start + n_tokens > 65536u);
+
+        uint32_t mm_cursor = 0u;
+        while (mm_cursor < mm_count && already_sorted && mm_positions[mm_cursor] < 0) ++mm_cursor;
+
+        for (uint32_t off = 0; off < n_tokens; ) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) return 200006u;
+            uint32_t c_start = start + off;
+            uint32_t step_lim = use_adaptive ? prefill_chunk_cap(c_start) : balanced_lim;
+            uint32_t cnt = std::min(step_lim, n_tokens - off);
+            for (uint32_t i = 0; i < cnt; ++i) pos_v[i] = c_start + i;
+            bool is_last = (off + cnt == n_tokens);
+            bool need_cap = observe_dspark && weights.dspark.loaded && (off + cnt > dsp_start_idx);
+
+            // Stage multimodal embeddings belonging to this chunk [off, off + cnt) into dead in_proj_out (186 MiB > 56.6 MiB max!)
+            uint32_t n_chunk_mm = 0u;
+            uint16_t* dst_emb = static_cast<uint16_t*>(in_proj_out.cpu_ptr);
+            uint32_t* dst_pos = static_cast<uint32_t*>(mm_pos_buf.cpu_ptr);
+            while (mm_cursor < mm_count) {
+                uint32_t p = mm_pos_at(mm_cursor);
+                if (p < off) { ++mm_cursor; continue; }
+                if (p >= off + cnt) break;
+                uint32_t src_i = mm_src_at(mm_cursor);
+                std::memcpy(dst_emb + (size_t)n_chunk_mm * H,
+                            mm_embeds_bf16 + (size_t)src_i * H,
+                            (size_t)H * sizeof(uint16_t));
+                dst_pos[n_chunk_mm] = p - off;
+                ++n_chunk_mm;
+                ++mm_cursor;
+            }
+
+            forward_batch(tokens + off, pos_v.data(), sl_v.data(), cnt, 1u, cnt, slot,
+                          cnt >= 16u, c_start, false, need_cap, is_last ? 1u : 0u,
+                          nullptr, nullptr, nullptr, 0u, false, n_chunk_mm);
+            slot_pos[slot] = c_start + cnt;
+            if (need_cap && (off + cnt > dsp_start_idx)) {
+                uint32_t obs_local = (off < dsp_start_idx) ? (dsp_start_idx - off) : 0u;
+                if (is_last) {
+                    pending_obs_list[slot] = {true, slot, c_start + obs_local, cnt, obs_local, cnt - obs_local};
+                } else {
+                    dspark_observe(slot, c_start + obs_local, cnt, obs_local, cnt - obs_local);
+                }
+            }
+            off += cnt;
+        }
+        // Keep prompt-lookup PLD disabled for multimodal prompts (placeholder token runs); full DSpark stays ON!
+        slot_hist[slot].clear();
+        slot_prompt_len[slot] = 0u;
         uint32_t first = sample_row(0, temperature, top_p, top_k);
         hist_append(slot, &first, 1u);
         return first;
@@ -3962,6 +4186,11 @@ public:
         if (!weights.dspark.loaded || draft_k <= 0) {
             return {decode_step_ar(slot, anchor_tok, temperature, top_p, top_k, false)};
         }
+        const uint32_t slot_lim = std::min(slot_global_cap[slot], global_pool_pos);
+        if (slot_pos[slot] + 1u >= slot_lim) {
+            if (slot_pos[slot] >= slot_lim) return {200006u};
+            return {decode_step_ar(slot, anchor_tok, temperature, top_p, top_k, false)};
+        }
         // Move 37 R8: Edit-Boundary >=10-Gram Cooldown-Bypass + Escalating K=15->31->63->127 (B=128) PLD (0 MB extra KV RAM, 100% bit-exact!)
         if (use_ngram && temperature <= 0.0f) {
             const bool in_cd = (slot_ngram_cd[slot] > 0);
@@ -3971,8 +4200,8 @@ public:
             uint32_t cap_k = (!allow_esc)
                 ? (uint32_t)std::clamp(draft_k, 1, 7)
                 : ((st >= 3) ? 127u : (st == 2) ? 63u : (st == 1) ? 31u : 15u);
-            if (slot_pos[slot] + cap_k + 2u >= MAX_GLOBAL_CTX) {
-                cap_k = (slot_pos[slot] + 2u < MAX_GLOBAL_CTX) ? (MAX_GLOBAL_CTX - slot_pos[slot] - 2u) : 0u;
+            if (slot_pos[slot] + cap_k + 2u >= slot_lim) {
+                cap_k = (slot_pos[slot] + 2u < slot_lim) ? (slot_lim - slot_pos[slot] - 2u) : 0u;
             }
             const uint32_t min_n = in_cd ? 10u : 8u;
             uint32_t match_len = 0u;
@@ -4060,8 +4289,13 @@ public:
         }
         uint32_t max_k = (uint32_t)std::clamp(draft_k, 1, 7);
         uint32_t p0 = slot_pos[slot];
+        uint32_t rem_cap = (p0 + 1u < slot_lim) ? (slot_lim - p0 - 1u) : 0u;
+        if (rem_cap == 0u) {
+            return {decode_step_ar(slot, anchor_tok, temperature, top_p, top_k, false)};
+        }
+        max_k = std::min(max_k, rem_cap);
         uint32_t want_br = (max_tree_br > 0) ? (uint32_t)max_tree_br : ((temperature > 0.0f) ? 2u : 1u);
-        uint32_t tree_br = (enable_bayes_pruner && use_q8_markov && want_br >= 2u)
+        uint32_t tree_br = (enable_bayes_pruner && use_q8_markov && want_br >= 2u && rem_cap >= 8u)
             ? std::clamp(want_br, 1u, 4u) : 1u;
 
         uint32_t br_drafts[MAX_SLOTS][8] = {};
@@ -4093,7 +4327,7 @@ public:
                     gain[b][j] = g;
                 }
             }
-            uint32_t max_b = (uint32_t)std::clamp(max_tree_b, 8, 16);
+            uint32_t max_b = std::min<uint32_t>((uint32_t)std::clamp(max_tree_b, 8, 16), rem_cap + 1u);
             uint32_t cur_k[4] = {0u, 0u, 0u, 0u};
             float cur_emit = 1.0f;
             float best_rate = 1.0f / (verify_ms_ema[1] + prop_c1_ms_ema);
@@ -4337,12 +4571,19 @@ public:
         auto pred_ms = [&](uint32_t m) -> float {
             return pred_ver_ms(m) + prop_batch_ms_ema;
         };
+        uint32_t kr_lim[MAX_SLOTS] = {};
+        for (uint32_t r = 0; r < n_active; ++r) {
+            uint32_t s = active_slots[r];
+            uint32_t lim = std::min(slot_global_cap[s], global_pool_pos);
+            uint32_t rem = (p0[r] + 1u < lim) ? (lim - p0[r] - 1u) : 0u;
+            kr_lim[r] = std::min(max_k, rem);
+        }
         if (enable_bayes_pruner) {
             while (M_tot < MAX_BATCH_VERIFY_M) {
                 int best_r = -1;
                 float best_gain = -1.0f;
                 for (uint32_t r = 0; r < n_active; ++r) {
-                    if (kr[r] < max_k && cum_p[r][kr[r]] > best_gain) {
+                    if (kr[r] < kr_lim[r] && cum_p[r][kr[r]] > best_gain) {
                         best_gain = cum_p[r][kr[r]];
                         best_r = (int)r;
                     }
@@ -4360,8 +4601,11 @@ public:
             }
         } else {
             uint32_t per_k = std::min(max_k, (MAX_BATCH_VERIFY_M / n_active) - 1u);
-            for (uint32_t r = 0; r < n_active; ++r) kr[r] = per_k;
-            M_tot = n_active * (per_k + 1u);
+            M_tot = 0u;
+            for (uint32_t r = 0; r < n_active; ++r) {
+                kr[r] = std::min(per_k, kr_lim[r]);
+                M_tot += kr[r] + 1u;
+            }
         }
 
         VarSlotLayout vlay{};

@@ -52,6 +52,8 @@ size_t mm_buf_size(const MMBuffer* buf);
 
 // Commit all allocated buffers into the Metal 4 residency set (must call after allocating new buffers)
 int mm_residency_commit(MMContext* ctx);
+// Wait for all in-flight GPU work & keepalive commits to complete (safe before arena resize/free)
+void mm_gpu_drain(MMContext* ctx);
 // Drain GPU and detach/end residency set BEFORE freeing MTLBuffers on shutdown (zero IOConnectUnmapMemory warnings)
 void mm_residency_release(MMContext* ctx);
 

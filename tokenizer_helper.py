@@ -4,6 +4,7 @@ Called ONCE per HTTP request before prefill (0% CPU & 0 GIL during decode / SSE 
 Supports OpenAI /v1/chat/completions, OpenAI /v1/completions, and Anthropic /v1/messages.
 """
 from collections import OrderedDict
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -59,13 +60,45 @@ def main():
     full_cache: OrderedDict[str, list[int]] = OrderedDict()
     pref_cache: OrderedDict[str, list[int]] = OrderedDict()
     msg_cache: OrderedDict[str, list[int]] = OrderedDict()
+    full_tok_sum = 0
+    pref_tok_sum = 0
+    msg_tok_sum = 0
+    last_long_render_sig = ""
+    last_long_render_ids: list[int] = []
+    last_long_msg_sig = ""
+    last_long_msg_ids: list[int] = []
     last_rendered_str = ""
     last_rendered_ids: list[int] = []
     last_rendered_offsets: list[tuple[int, int]] = []
     MAX_CACHE = 64
+    MAX_LRU_ENTRY_TOKS = 32768
+    MAX_CACHE_TOKENS = 262144
+    MAX_OFFSETS_CHARS = 262144
+
+    def _lru_put(cache: OrderedDict[str, list[int]], tok_sum: int, key: str, ids: list[int]) -> int:
+        if len(ids) > MAX_LRU_ENTRY_TOKS:
+            return tok_sum
+        old = cache.pop(key, None)
+        if old is not None:
+            tok_sum -= len(old)
+        cache[key] = ids
+        tok_sum += len(ids)
+        while len(cache) > MAX_CACHE or (tok_sum > MAX_CACHE_TOKENS and len(cache) > 1):
+            _, ev = cache.popitem(last=False)
+            tok_sum -= len(ev)
+        return tok_sum
 
     def encode_cached(rendered: str) -> list[int]:
+        nonlocal full_tok_sum, pref_tok_sum, last_long_render_sig, last_long_render_ids
         nonlocal last_rendered_str, last_rendered_ids, last_rendered_offsets
+        if len(rendered) > MAX_OFFSETS_CHARS:
+            sig = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+            if sig == last_long_render_sig:
+                return last_long_render_ids
+            ids = tok.encode(rendered, add_special_tokens=False)
+            last_long_render_sig = sig
+            last_long_render_ids = ids
+            return ids
         hit = full_cache.get(rendered)
         if hit is not None:
             full_cache.move_to_end(rendered)
@@ -84,9 +117,7 @@ def main():
                 else:
                     p_ids = tok.encode(prefix_str, add_special_tokens=False)
                     t_ids = tok.encode(rendered[sp:], add_special_tokens=False)
-                    pref_cache[prefix_str] = p_ids
-                    if len(pref_cache) > MAX_CACHE:
-                        pref_cache.popitem(last=False)
+                    pref_tok_sum = _lru_put(pref_cache, pref_tok_sum, prefix_str, p_ids)
                     ids = p_ids + t_ids
             # Offset-mapped 36x LCP fallback for long prompts without a cached turn boundary
             if ids is None and len(last_rendered_str) >= 1024 and last_rendered_offsets:
@@ -113,7 +144,7 @@ def main():
                         char_cut = last_rendered_offsets[k_idx - 1][1]
                         ids = last_rendered_ids[:k_idx] + tok.encode(rendered[char_cut:], add_special_tokens=False)
         if ids is None:
-            if len(rendered) >= 1024 and getattr(tok, "is_fast", False):
+            if 1024 <= len(rendered) <= MAX_OFFSETS_CHARS and getattr(tok, "is_fast", False):
                 enc = tok(rendered, add_special_tokens=False, return_offsets_mapping=True)
                 ids = enc["input_ids"]
                 last_rendered_str = rendered
@@ -121,9 +152,7 @@ def main():
                 last_rendered_offsets = enc["offset_mapping"]
             else:
                 ids = tok.encode(rendered, add_special_tokens=False)
-        full_cache[rendered] = ids
-        if len(full_cache) > MAX_CACHE:
-            full_cache.popitem(last=False)
+        full_tok_sum = _lru_put(full_cache, full_tok_sum, rendered, ids)
         return ids
 
     def get_msg_cache_key(endpoint: str, msgs, eff, tools) -> str:
@@ -201,18 +230,29 @@ def main():
                                 },
                             })
                 mkey = get_msg_cache_key("anthropic", msgs, eff, tools)
-                ids = msg_cache.get(mkey)
-                if ids is not None:
-                    msg_cache.move_to_end(mkey)
+                if len(mkey) > MAX_OFFSETS_CHARS:
+                    msig = hashlib.sha256(mkey.encode("utf-8")).hexdigest()
+                    if msig == last_long_msg_sig:
+                        ids = last_long_msg_ids
+                    else:
+                        kwargs = {"tokenize": False, "add_generation_prompt": True, "reasoning_effort": eff}
+                        if tools:
+                            kwargs["tools"] = tools
+                        rendered = tok.apply_chat_template(msgs, **kwargs)
+                        ids = encode_cached(rendered)
+                        last_long_msg_sig = msig
+                        last_long_msg_ids = ids
                 else:
-                    kwargs = {"tokenize": False, "add_generation_prompt": True, "reasoning_effort": eff}
-                    if tools:
-                        kwargs["tools"] = tools
-                    rendered = tok.apply_chat_template(msgs, **kwargs)
-                    ids = encode_cached(rendered)
-                    msg_cache[mkey] = ids
-                    if len(msg_cache) > MAX_CACHE:
-                        msg_cache.popitem(last=False)
+                    ids = msg_cache.get(mkey)
+                    if ids is not None:
+                        msg_cache.move_to_end(mkey)
+                    else:
+                        kwargs = {"tokenize": False, "add_generation_prompt": True, "reasoning_effort": eff}
+                        if tools:
+                            kwargs["tools"] = tools
+                        rendered = tok.apply_chat_template(msgs, **kwargs)
+                        ids = encode_cached(rendered)
+                        msg_tok_sum = _lru_put(msg_cache, msg_tok_sum, mkey, ids)
                 stop = body.get("stop_sequences") or []
                 if isinstance(stop, str):
                     stop = [stop]
@@ -228,20 +268,33 @@ def main():
                     eff = "none"
                 tools = body.get("tools")
                 mkey = get_msg_cache_key("openai", messages, eff, tools)
-                ids = msg_cache.get(mkey)
-                if ids is not None:
-                    msg_cache.move_to_end(mkey)
+                if len(mkey) > MAX_OFFSETS_CHARS:
+                    msig = hashlib.sha256(mkey.encode("utf-8")).hexdigest()
+                    if msig == last_long_msg_sig:
+                        ids = last_long_msg_ids
+                    else:
+                        kwargs = {"tokenize": False, "add_generation_prompt": True}
+                        if eff is not None:
+                            kwargs["reasoning_effort"] = eff
+                        if tools:
+                            kwargs["tools"] = tools
+                        rendered = tok.apply_chat_template(messages, **kwargs)
+                        ids = encode_cached(rendered)
+                        last_long_msg_sig = msig
+                        last_long_msg_ids = ids
                 else:
-                    kwargs = {"tokenize": False, "add_generation_prompt": True}
-                    if eff is not None:
-                        kwargs["reasoning_effort"] = eff
-                    if tools:
-                        kwargs["tools"] = tools
-                    rendered = tok.apply_chat_template(messages, **kwargs)
-                    ids = encode_cached(rendered)
-                    msg_cache[mkey] = ids
-                    if len(msg_cache) > MAX_CACHE:
-                        msg_cache.popitem(last=False)
+                    ids = msg_cache.get(mkey)
+                    if ids is not None:
+                        msg_cache.move_to_end(mkey)
+                    else:
+                        kwargs = {"tokenize": False, "add_generation_prompt": True}
+                        if eff is not None:
+                            kwargs["reasoning_effort"] = eff
+                        if tools:
+                            kwargs["tools"] = tools
+                        rendered = tok.apply_chat_template(messages, **kwargs)
+                        ids = encode_cached(rendered)
+                        msg_tok_sum = _lru_put(msg_cache, msg_tok_sum, mkey, ids)
                 stop = body.get("stop") or []
                 if isinstance(stop, str):
                     stop = [stop]
